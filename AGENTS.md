@@ -9,7 +9,7 @@ Follow [odonckers/conventions](https://github.com/odonckers/conventions) for the
 - Root (`*.blood`, `package.blood`): the `botlib` Blood package.
 - `route/cli/`: the `botroute` SSH bridge opener (`botroute.main`).
 - `protocol/`: pinned Wire v1 schemas (`SOURCE`, `client-frame.json`, `server-frame.json`).
-- `testing/blood/`: `probe` test driver, `schema.py` generator for `server.blood`, synthetic corpus `wire-v1.jsonl`, standalone `wire_ref.py`, offline test scripts (`local.py`, `direct.py`, `replay.py`), and `live.py` (stdlib-only live harness against pure-Blood `botd` when `BOTD_BIN` is set).
+- `testing/blood/`: `probe` test driver, `schema.py` generator for `server.blood`, synthetic corpus `wire-v1.jsonl`, standalone `wire_ref.py`, offline test scripts (`local.py`, `direct.py`, `replay.py`, `remote.py`), and `live.py` (stdlib-only live harness against pure-Blood `botd` when `BOTD_BIN` is set).
 - `testing/claude/`: synthetic Claude harness retained for live daemon testing.
 - `testing/verify.sh`: full offline verification runner.
 
@@ -24,7 +24,7 @@ Follow [odonckers/conventions](https://github.com/odonckers/conventions) for the
 
 Run from the repository root with Blood `0.0.22`, Clang 16+, and Python 3.11+ on `PATH`:
 
-- `bash testing/verify.sh`: runs schema check, `blood pkg fetch`, `blood check`, `blood test --engine vm`, `blood test --engine native`, `blood lint`, offline socket/replay probes, and `botroute` build + refusal check.
+- `bash testing/verify.sh`: runs schema check, `blood pkg fetch`, `blood check`, `blood test --engine vm`, `blood test --engine native`, `blood lint`, offline socket/replay/remote probes, and `botroute` build + refusal check.
 - `python3 testing/blood/schema.py --check`: fails when `server.blood` is stale.
 - `blood check`: type-check workspace members (`.`, `testing/blood`, `route/cli`).
 - `blood test --engine vm` / `blood test --engine native`: run unit tests.

@@ -1,0 +1,477 @@
+namespace botlib.transport
+
+/// SHA-256 certificate fingerprint pin in lowercase hexadecimal.
+pub struct Pin {
+    pub sha256_hex: str,
+}
+
+priv fn substr(s: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(s.byte(i))
+    }
+    out.to_str() ?? ""
+}
+
+/// Normalize a 64-character ASCII hex SHA-256 fingerprint to lowercase.
+pub fn normalize_pin(hex: str) -> Option<str> {
+    if hex.len() != 64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..64 {
+        let b = hex.byte(i)
+        if b >= 48 && b <= 57 {
+            out.push_byte(b)
+        } else if b >= 97 && b <= 102 {
+            out.push_byte(b)
+        } else if b >= 65 && b <= 70 {
+            out.push_byte(b + 32)
+        } else {
+            return .None
+        }
+    }
+    let .Ok(text) = try out.to_str() else { return .None }
+    .Some(text)
+}
+
+/// True when the string is a valid 64-character ASCII hexadecimal SHA-256 pin.
+pub fn valid_pin(hex: str) -> bool {
+    normalize_pin(hex) is .Some(_)
+}
+
+/// Constant-time comparison of two SHA-256 hex fingerprints.
+/// Both inputs must be valid 64-char hex strings; no early return on byte mismatch.
+pub fn pins_match(expected: str, actual: str) -> bool {
+    let .Some(exp) = normalize_pin(expected) else { return false }
+    let .Some(act) = normalize_pin(actual) else { return false }
+    let diff: u8 = 0
+    for i in 0..64 {
+        diff = diff | (exp.byte(i) ^ act.byte(i))
+    }
+    diff == 0
+}
+
+/// Remote TCP/TLS daemon endpoint configuration. No credential files are read.
+pub struct TcpEndpoint {
+    pub host: str,
+    pub port: u16,
+    pub server_name: str = "",
+    pub pin_sha256: str = "",
+    pub token: str = "",
+}
+
+/// Explicit daemon transport endpoint. No fallback between variants.
+pub enum Endpoint {
+    Unix { path: str },
+    Tcp { target: TcpEndpoint },
+    Bridge { program: str, args: Vec<str> },
+}
+
+priv fn parse_port(raw: str) -> Option<u16> {
+    if raw.is_empty() || raw.len() > 5 { return .None }
+    let val: u32 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 48 || b > 57 { return .None }
+        val = val * 10 + (b - 48).to_u32()
+    }
+    if val == 0 || val > 65535 { return .None }
+    .Some(val.to_u16())
+}
+
+priv fn split_host_port(authority: str) -> Option<(str, u16)> {
+    if authority.is_empty() { return .None }
+    let n = authority.len()
+    if authority.byte(0) == 91 {
+        // Bracketed IPv6 literal: [::1]:7443
+        let close = for i in 1..n {
+            if authority.byte(i) == 93 { break i }
+        } else { 0 }
+        if close <= 1 || close + 2 >= n || authority.byte(close + 1) != 58 {
+            return .None
+        }
+        let host = substr(authority, 1, close)
+        let .Some(port) = parse_port(substr(authority, close + 2, n)) else { return .None }
+        return .Some((host, port))
+    }
+    let colon: u64 = 0
+    let count: u64 = 0
+    for i in 0..n {
+        let b = authority.byte(i)
+        if b == 47 || b == 63 || b == 35 || b == 32 || b == 9 { return .None }
+        if b == 58 {
+            colon = i
+            count += 1
+        }
+    }
+    if count != 1 || colon == 0 || colon + 1 >= n { return .None }
+    let host = substr(authority, 0, colon)
+    let .Some(port) = parse_port(substr(authority, colon + 1, n)) else { return .None }
+    .Some((host, port))
+}
+
+/// Parse an explicit endpoint URI: unix:///abs/path, tcp://host:port, or tls://host:port.
+pub fn parse_endpoint(raw: str) -> Option<Endpoint> {
+    if raw.starts_with("unix:///") {
+        let path = substr(raw, 7, raw.len())
+        if path.len() < 2 { return .None }
+        return .Some(.Unix { path: path })
+    }
+    if raw.starts_with("tcp://") {
+        let authority = substr(raw, 6, raw.len())
+        let .Some((host, port)) = split_host_port(authority) else { return .None }
+        return .Some(.Tcp { target: TcpEndpoint { host: host, port: port } })
+    }
+    if raw.starts_with("tls://") {
+        let authority = substr(raw, 6, raw.len())
+        let .Some((host, port)) = split_host_port(authority) else { return .None }
+        return .Some(.Tcp { target: TcpEndpoint { host: host.clone(), port: port, server_name: host } })
+    }
+    .None
+}
+
+priv fn deadline(ms: u64) -> u64 {
+    std.perf.now_ns() + std.num.min(ms, 60000) * 1000000
+}
+
+priv fn timespec(ms: u64) -> std.os.Timespec {
+    let clamped = std.num.min(ms, 60000)
+    std.os.Timespec {
+        sec: (clamped / 1000).to_i64(),
+        nsec: ((clamped % 1000) * 1000000).to_i64(),
+    }
+}
+
+priv fn wait(fd: std.os.Fd, events: i16, end: u64) -> i32 needs { std.os.Libc } {
+    loop {
+        let now = std.perf.now_ns()
+        let ms: u64 = if now >= end { 0 } else { (end - now + 999999) / 1000000 }
+        let rc = std.os.term_poll(fd.borrow().raw_fd(), events, ms.to_i32())
+        if rc != -std.os.EINTR { return rc }
+        if std.perf.now_ns() >= end { return 0 }
+    }
+}
+
+/// Nonblocking TCP link to a literal IP host:port with bounded I/O and no credential file access.
+/// Note: Blood 0.0.22's `tls` package validates chains via `TrustStore` without a
+/// self-signed fingerprint-only bypass hook, so `Pin` / `pins_match` are provided
+/// for callers verifying DER fingerprints directly.
+pub linear struct TcpLink {
+    priv fd: std.os.Fd,
+    priv failed: bool = false,
+}
+
+/// Open a nonblocking TCP connection to a parsed IP literal with bounded connect timeout.
+pub fn TcpLink.open(target: TcpEndpoint, timeout_ms: u64) -> Option<TcpLink> needs { std.os.Libc } {
+    if target.host.is_empty() || target.port == 0 { return .None }
+    if !target.pin_sha256.is_empty() && !valid_pin(target.pin_sha256) { return .None }
+    let .Ok(ip) = try std.sys.IpAddr.parse(target.host) else { return .None }
+    let addr = std.sys.SocketAddr.from_ip(ip, target.port)
+    let .Ok(fd) = try std.os.tcp_connect_addr(addr, .Some(timespec(timeout_ms))) else { return .None }
+    let nb = try std.os.set_nonblocking(fd)
+    if nb is .Err(_) {
+        std.os.close(move fd) ?? ()
+        return .None
+    }
+    .Some(TcpLink { fd: move fd })
+}
+
+/// Release the TCP descriptor once.
+pub fn TcpLink.close(move link: TcpLink) needs { std.os.Libc } {
+    let TcpLink { fd, .. } = move link
+    std.os.close(move fd) ?? ()
+}
+
+/// Read up to 64 KiB within at most 60 seconds. EOF and errors are terminal.
+pub fn TcpLink.read(mut link: TcpLink, timeout_ms: u64) -> botlib.local.Read needs { std.os.Libc } {
+    if link.failed { return .Error }
+    let end = deadline(timeout_ms)
+    loop {
+        let rc = wait(link.fd, std.os.POLLIN, end)
+        if rc == 0 { return .Timeout }
+        if rc < 0 { link.failed = true; return .Error }
+        let buf = std.bytes.Bytes.zeroed(65536)
+        try {
+            let n = std.os.recv(link.fd, mut buf.slice_mut(0, 65536))?
+            if n == 0 { link.failed = true; return .Eof }
+            buf.truncate(n)
+            return .Data(move buf)
+        } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN { link.failed = true; return .Error }
+                if std.perf.now_ns() >= end { return .Timeout }
+            }
+        }
+    }
+}
+
+/// Write all bytes within one deadline, enforcing the 16 MiB Wire v1 frame budget.
+pub fn TcpLink.write(mut link: TcpLink, bytes: [u8], timeout_ms: u64) -> bool needs { std.os.Libc } {
+    if link.failed || bytes.len() > botlib.LIMIT + 4 {
+        link.failed = true
+        return false
+    }
+    let end = deadline(timeout_ms)
+    let at: u64 = 0
+    while at < bytes.len() {
+        if at > 0 && std.perf.now_ns() >= end { break }
+        if wait(link.fd, std.os.POLLOUT, end) <= 0 { break }
+        try {
+            let n = std.os.send(link.fd, bytes[at..bytes.len()])?
+            if n == 0 { break }
+            at += n
+        } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN || std.perf.now_ns() >= end { break }
+            }
+        }
+    }
+    link.failed = at != bytes.len()
+    !link.failed
+}
+
+/// Piped stdio bridge subprocess with separate stderr and zero shell interpolation.
+pub linear struct BridgeLink {
+    priv child: std.sys.IoChild,
+    priv failed: bool = false,
+}
+
+/// Spawn a configured bridge command directly with piped stdin/stdout and captured stderr.
+pub fn BridgeLink.open(program: str, args: Vec<str>) -> Option<BridgeLink> needs { std.sys.Process } {
+    if program.is_empty() { return .None }
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0,
+    }
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) else { return .None }
+    .Some(BridgeLink { child: move child })
+}
+
+/// Close stdin and stop the bridge subprocess.
+pub fn BridgeLink.close(move link: BridgeLink) needs { std.sys.Process } {
+    let BridgeLink { child, .. } = move link
+    child.close_stdin()
+    child.abort()
+}
+
+/// Read up to 64 KiB from the bridge's stdout within at most 60 seconds.
+pub fn BridgeLink.read(mut link: BridgeLink, timeout_ms: u64) -> botlib.local.Read {
+    if link.failed { return .Error }
+    let buf = std.bytes.Bytes.new()
+    let ns = std.num.min(timeout_ms, 60000) * 1000000
+    try {
+        let n = link.child.read_stdout_within(mut buf, ns)?
+        if n == 0 { link.failed = true; return .Eof }
+        return .Data(move buf)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut || kind is .WouldBlock { return .Timeout }
+            link.failed = true
+            return .Error
+        }
+    }
+}
+
+/// Write all bytes to the bridge's stdin, enforcing the 16 MiB Wire v1 frame budget.
+pub fn BridgeLink.write(mut link: BridgeLink, bytes: [u8], _timeout_ms: u64) -> bool {
+    if link.failed || bytes.len() > botlib.LIMIT + 4 {
+        link.failed = true
+        return false
+    }
+    try {
+        link.child.write_all(bytes)?
+        return true
+    } catch {
+        std.sys.IoError { .. } => {
+            link.failed = true
+            return false
+        }
+    }
+}
+
+priv linear enum RemoteLink {
+    Tcp(TcpLink),
+    Bridge(BridgeLink),
+}
+
+/// Transport-agnostic Wire v1 session over TCP or a stdio bridge subprocess.
+/// Reuses `botlib.client.Client` state machine, heartbeat, identity binding, and single-write guard.
+pub linear struct RemoteSession {
+    pub client: botlib.client.Client,
+    priv endpoint: Endpoint,
+    priv link: Option<RemoteLink> = .None,
+    priv bound: botlib.client.Host = botlib.client.Host {},
+    priv written: u64 = 0,
+    priv sent: u64 = 0,
+    priv heard: u64 = 0,
+}
+
+/// Create a disconnected remote session for the given endpoint and client selection.
+pub fn remote_session(move endpoint: Endpoint, move client: botlib.client.Client) -> RemoteSession {
+    RemoteSession { endpoint: move endpoint, client: move client }
+}
+
+priv fn release_remote(move current: Option<RemoteLink>) needs { std.os.Libc, std.sys.Process } {
+    if move current is .Some(link) {
+        match move link {
+            .Tcp(t) => TcpLink.close(move t),
+            .Bridge(b) => BridgeLink.close(move b),
+        }
+    }
+}
+
+/// Drop the current link and invalidate client actions while retaining identity binding.
+pub fn RemoteSession.disconnect(mut s: RemoteSession) needs { std.os.Libc, std.sys.Process } {
+    release_remote(std.mem.replace(mut s.link, .None))
+    s.written = 0
+    if !s.client.closed { s.client.lost() }
+}
+
+/// Close the remote session and release any underlying descriptor or child process.
+pub fn RemoteSession.close(move s: RemoteSession) needs { std.os.Libc, std.sys.Process } {
+    let RemoteSession { link, .. } = move s
+    release_remote(move link)
+}
+
+/// Submit nonempty output from this session's client exactly once.
+pub fn RemoteSession.write(mut s: RemoteSession, bytes: [u8], timeout_ms: u64) -> bool needs { std.os.Libc, std.sys.Process } {
+    if bytes.is_empty() || !s.client.live { return false }
+    if s.client.request_id() <= s.written { return false }
+    s.written = s.client.request_id()
+    transmit_remote(mut s, bytes, timeout_ms)
+}
+
+priv fn transmit_remote(mut s: RemoteSession, bytes: [u8], timeout_ms: u64) -> bool needs { std.os.Libc, std.sys.Process } {
+    if std.mem.replace(mut s.link, .None) is .Some(link) {
+        let ok = false
+        match move link {
+            .Tcp(t) => {
+                ok = t.write(bytes, timeout_ms)
+                if ok {
+                    release_remote(std.mem.replace(mut s.link, .Some(.Tcp(move t))))
+                } else {
+                    TcpLink.close(move t)
+                }
+            },
+            .Bridge(b) => {
+                ok = b.write(bytes, timeout_ms)
+                if ok {
+                    release_remote(std.mem.replace(mut s.link, .Some(.Bridge(move b))))
+                } else {
+                    BridgeLink.close(move b)
+                }
+            },
+        }
+        if ok {
+            s.sent = std.perf.now_ns()
+            return true
+        }
+    }
+    s.disconnect()
+    false
+}
+
+priv fn receive_remote(mut s: RemoteSession, timeout_ms: u64) -> botlib.local.Read needs { std.os.Libc, std.sys.Process } {
+    if std.mem.replace(mut s.link, .None) is .Some(link) {
+        let result: botlib.local.Read = .Error
+        match move link {
+            .Tcp(t) => {
+                result = t.read(timeout_ms)
+                release_remote(std.mem.replace(mut s.link, .Some(.Tcp(move t))))
+            },
+            .Bridge(b) => {
+                result = b.read(timeout_ms)
+                release_remote(std.mem.replace(mut s.link, .Some(.Bridge(move b))))
+            },
+        }
+        return result
+    }
+    .Error
+}
+
+priv fn accepts_remote(bound: botlib.client.Host, host: botlib.client.Host) -> bool {
+    let role_ok = host.role == "operator" || host.role == "observer"
+    role_ok && host.heartbeat_ms > 0 &&
+        (bound.server.is_empty() || (bound.server == host.server && bound.log_id == host.log_id && bound.role == host.role))
+}
+
+priv fn remaining_ms(start: u64, now: u64, ms: u64) -> u64 {
+    let elapsed = (now - start) / 1000000
+    if elapsed >= ms { 0 } else { ms - elapsed }
+}
+
+/// Explicitly connect to the configured endpoint and send the initial Wire v1 hello.
+pub fn RemoteSession.connect(mut s: RemoteSession) -> bool needs { std.os.Libc, std.sys.Process } {
+    s.disconnect()
+    let hello = std.bytes.Bytes.new()
+    match s.endpoint {
+        .Unix { .. } => { return false },
+        .Tcp { target } => {
+            let .Some(link) = TcpLink.open(target, 5000) else { return false }
+            release_remote(std.mem.replace(mut s.link, .Some(.Tcp(move link))))
+            let base = s.client.start()
+            hello = if !target.token.is_empty() {
+                botlib.hello_with_token(target.token)
+            } else {
+                move base
+            }
+        },
+        .Bridge { program, args } => {
+            let .Some(link) = BridgeLink.open(program, args) else { return false }
+            release_remote(std.mem.replace(mut s.link, .Some(.Bridge(move link))))
+            hello = s.client.start()
+        },
+    }
+    if hello.is_empty() {
+        s.disconnect()
+        return false
+    }
+    s.heard = std.perf.now_ns()
+    transmit_remote(mut s, hello.view_of(), 1000)
+}
+
+/// Poll for input, heartbeat or caller deadline, mirroring `botlib.local.Session.poll`.
+pub fn RemoteSession.poll(mut s: RemoteSession, timeout_ms: u64) -> botlib.local.Poll needs { std.os.Libc, std.sys.Process } {
+    if s.client.closed { s.disconnect(); return .Closed }
+    let now = std.perf.now_ns()
+    let beat = s.client.host.heartbeat_ms
+    let quiet = remaining_ms(s.heard, now, if beat == 0 { 5000 } else { 3 * std.num.min(beat, std.u64.MAX / 3) })
+    if quiet == 0 {
+        s.disconnect()
+        s.client.error = "timeout"
+        return .Closed
+    }
+    let wait_ms = std.num.min(timeout_ms, quiet)
+    if beat > 0 {
+        let due = remaining_ms(s.sent, now, beat)
+        if due == 0 {
+            if !transmit_remote(mut s, botlib.heartbeat().view_of(), 1000) { return .Closed }
+            wait_ms = 0
+        }
+        wait_ms = std.num.min(wait_ms, due)
+    }
+    match receive_remote(mut s, wait_ms) {
+        .Timeout => .Idle,
+        .Data(bytes) => {
+            let before = s.client.received
+            let out = s.client.feed(bytes.view_of())
+            if !out.is_empty() { s.written = s.client.request_id() }
+            if s.client.closed { s.disconnect(); return .Closed }
+            if s.client.received != before {
+                s.heard = std.perf.now_ns()
+                if !accepts_remote(s.bound, s.client.host) {
+                    s.disconnect()
+                    s.client.error = "identity_changed"
+                    return .Closed
+                }
+                if s.bound.server.is_empty() { s.bound = s.client.host.clone() }
+            }
+            if !out.is_empty() && !transmit_remote(mut s, out.view_of(), 1000) { return .Closed }
+            .Progress
+        },
+        .Eof | .Error => { s.disconnect(); .Closed },
+    }
+}

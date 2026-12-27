@@ -1,0 +1,139 @@
+namespace botlib.transport
+
+priv fn decode_single(bytes: std.bytes.Bytes) -> botlib.Frame {
+    let reader = botlib.Reader.new()
+    let frames = reader.read(bytes.view_of())
+    assert !reader.failed
+    assert reader.complete()
+    assert frames.len() == 1
+    frames[0].clone()
+}
+
+test "pin validation and normalization" {
+    let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    assert valid_pin(lower)
+    assert valid_pin(upper)
+    assert (normalize_pin(upper) ?? "") == lower
+    assert !valid_pin("")
+    assert !valid_pin("0123")
+    assert !valid_pin("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde")
+    assert !valid_pin("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0")
+    assert !valid_pin("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg")
+    assert !valid_pin("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde:")
+    let pin = Pin { sha256_hex: lower }
+    assert valid_pin(pin.sha256_hex)
+}
+
+test "pins_match compares full normalized digests" {
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let a_upper = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let diff_start = "baaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let diff_end = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"
+    assert pins_match(a, a)
+    assert pins_match(a, a_upper)
+    assert !pins_match(a, diff_start)
+    assert !pins_match(a, diff_end)
+    assert !pins_match("", a)
+    assert !pins_match(a, "not-a-pin")
+}
+
+test "parse_endpoint supports unix, tcp, tls, and ipv6" {
+    let .Some(.Unix { path }) = parse_endpoint("unix:///tmp/botd.sock") else { assert false; return }
+    assert path == "/tmp/botd.sock"
+
+    let .Some(.Tcp { target: tcp }) = parse_endpoint("tcp://127.0.0.1:7443") else { assert false; return }
+    assert tcp.host == "127.0.0.1"
+    assert tcp.port == 7443
+    assert tcp.server_name.is_empty()
+
+    let .Some(.Tcp { target: tls }) = parse_endpoint("tls://nas.example:7443") else { assert false; return }
+    assert tls.host == "nas.example"
+    assert tls.port == 7443
+    assert tls.server_name == "nas.example"
+
+    let .Some(.Tcp { target: v6 }) = parse_endpoint("tcp://[::1]:8080") else { assert false; return }
+    assert v6.host == "::1"
+    assert v6.port == 8080
+}
+
+test "parse_endpoint rejects malformed URIs" {
+    assert parse_endpoint("") is .None
+    assert parse_endpoint("http://127.0.0.1:7443") is .None
+    assert parse_endpoint("unix://relative.sock") is .None
+    assert parse_endpoint("unix:///") is .None
+    assert parse_endpoint("tcp://") is .None
+    assert parse_endpoint("tcp://127.0.0.1") is .None
+    assert parse_endpoint("tcp://:7443") is .None
+    assert parse_endpoint("tcp://127.0.0.1:0") is .None
+    assert parse_endpoint("tcp://127.0.0.1:65536") is .None
+    assert parse_endpoint("tcp://127.0.0.1:abc") is .None
+    assert parse_endpoint("tcp://127.0.0.1:7443/path") is .None
+    assert parse_endpoint("tcp://127.0.0.1:7443?x=1") is .None
+    assert parse_endpoint("tcp://[::1]") is .None
+    assert parse_endpoint("tcp://[]:7443") is .None
+}
+
+test "paired hello request frames match ClientHello schema" {
+    assert botlib.hello_with_token("").is_empty()
+    let tok = "bdt_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let h_tok = decode_single(botlib.hello_with_token(tok))
+    assert h_tok.kind == "hello"
+    assert (botlib.field(h_tok.value, "protocol").as_u64() ?? 0) == 1
+    assert botlib.text(h_tok.value, "client") == "botlib-blood 0.1.0"
+    assert botlib.text(h_tok.value, "token") == tok
+
+    assert botlib.hello_with_pairing_code("", "phone").is_empty()
+    let proof = "6c1f0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab"
+    let h_pair = decode_single(botlib.hello_with_pairing_code(proof, "owens-iphone"))
+    assert h_pair.kind == "hello"
+    let pair = botlib.field(h_pair.value, "pair")
+    assert botlib.text(pair, "proof") == proof
+    assert botlib.text(pair, "name") == "owens-iphone"
+
+    let h_pair_no_name = decode_single(botlib.hello_with_pairing_code(proof, ""))
+    let pair2 = botlib.field(h_pair_no_name.value, "pair")
+    assert botlib.text(pair2, "proof") == proof
+    assert botlib.field(pair2, "name") is .Null
+}
+
+test "device management request frames match schema" {
+    let create_full = decode_single(botlib.create_pairing_code(3, "kitchen tablet", "observer"))
+    assert create_full.kind == "request"
+    assert (botlib.field(create_full.value, "id").as_u64() ?? 0) == 3
+    let body = botlib.field(create_full.value, "body")
+    assert botlib.text(body, "method") == "create_pairing_code"
+    assert botlib.text(body, "label") == "kitchen tablet"
+    assert botlib.text(body, "role") == "observer"
+
+    let create_min = decode_single(botlib.create_pairing_code(4, "", ""))
+    let min_body = botlib.field(create_min.value, "body")
+    assert botlib.text(min_body, "method") == "create_pairing_code"
+    assert botlib.field(min_body, "label") is .Null
+    assert botlib.field(min_body, "role") is .Null
+
+    let list_f = decode_single(botlib.list_devices(5))
+    assert (botlib.field(list_f.value, "id").as_u64() ?? 0) == 5
+    assert botlib.text(botlib.field(list_f.value, "body"), "method") == "list_devices"
+
+    assert botlib.revoke_device(6, "").is_empty()
+    let revoke_f = decode_single(botlib.revoke_device(6, "owens-iphone"))
+    assert (botlib.field(revoke_f.value, "id").as_u64() ?? 0) == 6
+    let rev_body = botlib.field(revoke_f.value, "body")
+    assert botlib.text(rev_body, "method") == "revoke_device"
+    assert botlib.text(rev_body, "device") == "owens-iphone"
+}
+
+test "remote session accepts operator or observer and enforces identity binding" {
+    let op = botlib.client.Host { server: "nas", log_id: "log1", role: "operator", heartbeat_ms: 100 }
+    let obs = botlib.client.Host { server: "nas", log_id: "log1", role: "observer", heartbeat_ms: 100 }
+    let guest = botlib.client.Host { server: "nas", log_id: "log1", role: "guest", heartbeat_ms: 100 }
+    assert accepts_remote(botlib.client.Host {}, op)
+    assert accepts_remote(botlib.client.Host {}, obs)
+    assert !accepts_remote(botlib.client.Host {}, guest)
+    assert accepts_remote(op, op)
+    assert !accepts_remote(op, obs)
+    let moved = op.clone()
+    moved.log_id = "log2"
+    assert !accepts_remote(op, moved)
+}

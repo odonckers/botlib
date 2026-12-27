@@ -41,6 +41,9 @@ python3 testing/blood/direct.py "${TMP_DIR}/wire-probe"
 echo "==> Running offline two-process Wire v1 corpus replay"
 python3 testing/blood/replay.py "${TMP_DIR}/wire-probe"
 
+echo "==> Running offline TCP loopback and stdio bridge probe"
+python3 testing/blood/remote.py "${TMP_DIR}/wire-probe"
+
 echo "==> Building botroute.main (--dev)"
 blood build botroute.main --dev -o "${TMP_DIR}/botlib-route"
 
