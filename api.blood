@@ -1,0 +1,779 @@
+namespace botlib.client
+
+/// Configured peer host summary returned by `describe_server`.
+@derive(std.Json) pub struct PeerHostSummary {
+    pub name: str = "",
+    pub endpoint: str = "",
+    pub role: str = "",
+    pub allow_outbound: bool = false,
+    pub allow_inbound: bool = false,
+    pub allowed_directions: Vec<str> = [],
+    pub allowed_bots: Vec<str> = [],
+}
+
+/// Effective per-bot communication policy returned by `describe_server`.
+@derive(std.Json) pub struct BotPolicySummary {
+    pub name: str = "",
+    pub id: str = "",
+    pub role: str = "",
+    pub host: str = "",
+    pub reports_to: str = "",
+    pub escalate_to: Vec<str> = [],
+    pub talk_to: Vec<str> = [],
+    pub handoff_to: Vec<str> = [],
+    pub delegate_to: Vec<str> = [],
+    pub oversee: Vec<str> = [],
+    pub cross_server_to: Vec<str> = [],
+    pub ask_before: Vec<str> = [],
+    pub max_hops: u32 = 4,
+}
+
+/// Harness profile capability summary returned by `describe_server`.
+@derive(std.Json) pub struct ProfileSummary {
+    pub profile: str = "",
+    pub enforcement: str = "",
+    pub permission_modes: Vec<str> = [],
+    pub features: Vec<str> = [],
+}
+
+/// Server thread default settings returned by `describe_server`.
+@derive(std.Json) pub struct ThreadDefaultsSummary {
+    pub profile: str = "",
+    pub model: str = "",
+    pub permission_mode: str = "",
+}
+
+/// Typed `describe_server` response including host role, peers, and bot policies.
+pub struct ServerDescription {
+    pub state: str = "idle",
+    pub name: str = "",
+    pub host_role: str = "",
+    pub default_bot: str = "",
+    pub asks: str = "",
+    pub defaults: ThreadDefaultsSummary = ThreadDefaultsSummary {},
+    pub profiles: Vec<ProfileSummary> = [],
+    pub peers: Vec<PeerHostSummary> = [],
+    pub bot_policies: Vec<BotPolicySummary> = [],
+    pub raw: std.json.Value = .Null,
+    pub error: str = "",
+}
+
+/// Local or federated contact summary returned by `list_contacts` / `resolve_contact`.
+@derive(std.Json) pub struct ContactSummary {
+    pub id: str = "",
+    pub name: str = "",
+    pub host: str = "",
+    pub role: str = "",
+    pub description: str = "",
+    pub standing_thread: str = "",
+    pub avatar: str = "",
+    pub online: bool = true,
+    pub allowed_directions: Vec<str> = [],
+}
+
+/// Correlated `list_contacts` / `resolve_contact` result.
+pub struct ContactsRead {
+    pub state: str = "idle",
+    pub entries: Vec<ContactSummary> = [],
+    pub error: str = "",
+}
+
+/// Correlated `handoff_task` outcome.
+pub struct HandoffResult {
+    pub state: str = "idle",
+    pub task: str = "",
+    pub from_bot: str = "",
+    pub from_host: str = "",
+    pub to_bot: str = "",
+    pub to_host: str = "",
+    pub direction: str = "",
+    pub hops: u32 = 0,
+    pub status: str = "",
+    pub raw: std.json.Value = .Null,
+    pub error: str = "",
+}
+
+/// Correlated `review_peer_send` response.
+pub struct PeerSendReview {
+    pub state: str = "idle",
+    pub parent: str = "",
+    pub command: str = "",
+    pub review: str = "",
+    pub summary: str = "",
+    pub error: str = "",
+}
+
+/// Correlated `send_peer_task` response.
+pub struct PeerSent {
+    pub state: str = "idle",
+    pub parent: str = "",
+    pub command: str = "",
+    pub task: str = "",
+    pub error: str = "",
+}
+
+/// Correlated `review_peer_task` response.
+pub struct PeerTaskReview {
+    pub state: str = "idle",
+    pub task: str = "",
+    pub review: str = "",
+    pub from: Vec<str> = [],
+    pub recipient: str = "",
+    pub title: str = "",
+    pub brief: str = "",
+    pub parent: str = "",
+    pub error: str = "",
+}
+
+/// Correlated `decide_peer_task` response.
+pub struct PeerTaskDecision {
+    pub state: str = "idle",
+    pub task: str = "",
+    pub approved: bool = false,
+    pub error: str = "",
+}
+
+/// Correlated `read_peer_decision` response.
+pub struct PeerDecisionStatus {
+    pub state: str = "idle",
+    pub task: str = "",
+    pub review: str = "",
+    pub approved: bool = false,
+    pub at: u64 = 0,
+    pub error: str = "",
+}
+
+/// Correlated `create_pairing_code` response.
+pub struct PairingCodeRead {
+    pub state: str = "idle",
+    pub code: str = "",
+    pub fingerprint: str = "",
+    pub addresses: Vec<str> = [],
+    pub role: str = "",
+    pub expires_at: u64 = 0,
+    pub notice: str = "",
+    pub error: str = "",
+}
+
+/// One paired device returned by `list_devices`.
+@derive(std.Json) pub struct DeviceSummary {
+    pub device: str = "",
+    pub label: str = "",
+    pub member: str = "",
+    pub role: str = "",
+    pub paired_at: u64 = 0,
+    pub last_seen: u64 = 0,
+    pub connections: u32 = 0,
+}
+
+/// Correlated `list_devices` response.
+pub struct DevicesRead {
+    pub state: str = "idle",
+    pub devices: Vec<DeviceSummary> = [],
+    pub error: str = "",
+}
+
+/// Correlated `revoke_device` response.
+pub struct DeviceRevoked {
+    pub state: str = "idle",
+    pub device: str = "",
+    pub closed: u32 = 0,
+    pub error: str = "",
+}
+
+/// Correlated `read_bot_settings` / `save_bot_settings` state.
+pub struct BotSettingsRead {
+    pub state: str = "idle",
+    pub bot: str = "",
+    pub revision: str = "",
+    pub description: str = "",
+    pub avatar: str = "",
+    pub avatar_choices: Vec<str> = [],
+    pub atomic_description_avatar: bool = false,
+    pub raw: std.json.Value = .Null,
+    pub error: str = "",
+}
+
+priv fn str_vec(arr: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if arr.is_array() {
+        for i in 0..arr.len() {
+            let v = arr.at(i) ?? .Null
+            let s = v.as_str() ?? ""
+            if !s.is_empty() { out.push(s) }
+        }
+    }
+    out
+}
+
+/// Parse a `describe_server` response body (`kind == "server"`).
+pub fn parse_server_description(body: std.json.Value) -> Option<ServerDescription> {
+    if botlib.text(body, "kind") != "server" { return .None }
+    let name = botlib.text(body, "name")
+    if name.is_empty() { return .None }
+    let profiles: Vec<ProfileSummary> = []
+    let raw_profiles = botlib.field(body, "profiles")
+    if raw_profiles.is_array() {
+        for i in 0..raw_profiles.len() {
+            let p = raw_profiles.at(i) ?? .Null
+            let caps = botlib.field(p, "capabilities")
+            profiles.push(ProfileSummary {
+                profile: botlib.text(p, "profile"),
+                enforcement: botlib.text(caps, "enforcement"),
+                permission_modes: str_vec(botlib.field(caps, "permission_modes")),
+                features: str_vec(botlib.field(caps, "features")),
+            })
+        }
+    }
+    let defs = botlib.field(body, "defaults")
+    let def_model = botlib.field(defs, "model")
+    let defaults = ThreadDefaultsSummary {
+        profile: botlib.text(defs, "profile"),
+        model: if def_model.is_object() { botlib.text(def_model, "model") } else { def_model.as_str() ?? "" },
+        permission_mode: botlib.text(defs, "permission_mode"),
+    }
+    let peers: Vec<PeerHostSummary> = []
+    let raw_peers = botlib.field(body, "peers")
+    if raw_peers.is_array() {
+        for i in 0..raw_peers.len() {
+            let h = raw_peers.at(i) ?? .Null
+            let pname = if !botlib.text(h, "name").is_empty() { botlib.text(h, "name") } else { botlib.text(h, "alias") }
+            if !pname.is_empty() {
+                peers.push(PeerHostSummary {
+                    name: pname,
+                    endpoint: botlib.text(h, "endpoint"),
+                    role: botlib.text(h, "role"),
+                    allow_outbound: botlib.field(h, "allow_outbound").as_bool() ?? false,
+                    allow_inbound: botlib.field(h, "allow_inbound").as_bool() ?? false,
+                    allowed_directions: str_vec(botlib.field(h, "allowed_directions")),
+                    allowed_bots: str_vec(botlib.field(h, "allowed_bots")),
+                })
+            }
+        }
+    }
+    let bot_policies: Vec<BotPolicySummary> = []
+    let raw_bp = botlib.field(body, "bot_policies")
+    if raw_bp.is_array() {
+        for i in 0..raw_bp.len() {
+            let b = raw_bp.at(i) ?? .Null
+            let bname = botlib.text(b, "name")
+            if !bname.is_empty() {
+                let hops = num(b, "max_hops")
+                bot_policies.push(BotPolicySummary {
+                    name: bname,
+                    id: botlib.text(b, "id"),
+                    role: botlib.text(b, "role"),
+                    host: botlib.text(b, "host"),
+                    reports_to: botlib.text(b, "reports_to"),
+                    escalate_to: str_vec(botlib.field(b, "escalate_to")),
+                    talk_to: str_vec(botlib.field(b, "talk_to")),
+                    handoff_to: str_vec(botlib.field(b, "handoff_to")),
+                    delegate_to: str_vec(botlib.field(b, "delegate_to")),
+                    oversee: str_vec(botlib.field(b, "oversee")),
+                    cross_server_to: str_vec(botlib.field(b, "cross_server_to")),
+                    ask_before: str_vec(botlib.field(b, "ask_before")),
+                    max_hops: if hops == 0 { 4u32 } else { hops.to_u32() },
+                })
+            }
+        }
+    }
+    .Some(ServerDescription {
+        state: "ready",
+        name: name,
+        host_role: botlib.text(body, "host_role"),
+        default_bot: botlib.text(body, "default_bot"),
+        asks: botlib.text(body, "asks"),
+        defaults: defaults,
+        profiles: profiles,
+        peers: peers,
+        bot_policies: bot_policies,
+        raw: body.clone(),
+        error: "",
+    })
+}
+
+/// Parse a `list_contacts` or `resolve_contact` response body (`kind == "contacts"`).
+pub fn parse_contacts(body: std.json.Value) -> Option<Vec<ContactSummary>> {
+    if botlib.text(body, "kind") != "contacts" { return .None }
+    let raw = botlib.field(body, "entries")
+    if !raw.is_array() { return .None }
+    let out: Vec<ContactSummary> = []
+    for i in 0..raw.len() {
+        let row = raw.at(i) ?? .Null
+        let name = botlib.text(row, "name")
+        if name.is_empty() { return .None }
+        out.push(ContactSummary {
+            id: botlib.text(row, "id"),
+            name: name,
+            host: botlib.text(row, "host"),
+            role: botlib.text(row, "role"),
+            description: botlib.text(row, "description"),
+            standing_thread: botlib.text(row, "standing_thread"),
+            avatar: botlib.text(row, "avatar"),
+            online: botlib.field(row, "online").as_bool() ?? true,
+            allowed_directions: str_vec(botlib.field(row, "allowed_directions")),
+        })
+    }
+    .Some(out)
+}
+
+priv fn read_ready(c: Client, epoch: u64) -> bool {
+    c.live && c.epoch == epoch && (c.host.role == "operator" || c.host.role == "observer")
+}
+
+priv fn register_rpc(mut c: Client, kind: str, move data: std.bytes.Bytes) -> std.bytes.Bytes {
+    if data.is_empty() { return data }
+    c.call += 1
+    c.rpc_calls.insert(c.call, kind.clone())
+    data
+}
+
+/// Ask the daemon for server identity, host role, profiles, peers, and bot policies.
+pub fn Client.describe_server(mut c: Client, epoch: u64, project: str) -> std.bytes.Bytes {
+    if !read_ready(c, epoch) { return std.bytes.Bytes.new() }
+    let data = botlib.describe_server(c.call + 1, project)
+    if !data.is_empty() { c.server_desc = ServerDescription { state: "pending" } }
+    register_rpc(mut c, "describe_server", move data)
+}
+
+/// List local and federated bot contacts visible on this connection.
+pub fn Client.list_contacts(mut c: Client, epoch: u64) -> std.bytes.Bytes {
+    if !read_ready(c, epoch) { return std.bytes.Bytes.new() }
+    let data = botlib.list_contacts(c.call + 1)
+    if !data.is_empty() { c.contacts = ContactsRead { state: "pending" } }
+    register_rpc(mut c, "contacts", move data)
+}
+
+/// Resolve one contact by `name@host` address or local bot name.
+pub fn Client.resolve_contact(mut c: Client, epoch: u64, address: str) -> std.bytes.Bytes {
+    if !read_ready(c, epoch) || address.is_empty() { return std.bytes.Bytes.new() }
+    let data = botlib.resolve_contact(c.call + 1, address)
+    if !data.is_empty() { c.contacts = ContactsRead { state: "pending" } }
+    register_rpc(mut c, "contacts", move data)
+}
+
+/// Issue a raw `project_command` body JSON on a live operator client.
+pub fn Client.project_command(mut c: Client, epoch: u64, project: str, command: str, body_json: str) -> std.bytes.Bytes {
+    if !operator_ready(c, epoch, command) || project.is_empty() || body_json.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let data = botlib.project_command(c.call + 1, project, command, body_json)
+    submit(mut c, command, move data)
+}
+
+/// Create a project on a live operator client.
+pub fn Client.create_project(mut c: Client, epoch: u64, command: str, spec: botlib.ProjectCreateSpec) -> std.bytes.Bytes {
+    if !operator_ready(c, epoch, command) || spec.project.is_empty() || spec.root.is_empty() || spec.title.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let data = botlib.create_project(c.call + 1, command, spec)
+    submit(mut c, command, move data)
+}
+
+/// Rename a project on a live operator client.
+pub fn Client.rename_project(mut c: Client, epoch: u64, command: str, spec: botlib.ProjectRenameSpec) -> std.bytes.Bytes {
+    if !operator_ready(c, epoch, command) || spec.project.is_empty() || spec.title.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let data = botlib.rename_project(c.call + 1, command, spec)
+    submit(mut c, command, move data)
+}
+
+/// Trust or untrust a project on a live operator client.
+pub fn Client.trust_project(mut c: Client, epoch: u64, project: str, command: str, trusted: bool) -> std.bytes.Bytes {
+    if !operator_ready(c, epoch, command) || project.is_empty() { return std.bytes.Bytes.new() }
+    let data = botlib.trust_project(c.call + 1, project, command, trusted)
+    submit(mut c, command, move data)
+}
+
+/// Remove a project on a live operator client.
+pub fn Client.remove_project(mut c: Client, epoch: u64, project: str, command: str) -> std.bytes.Bytes {
+    if !operator_ready(c, epoch, command) || project.is_empty() { return std.bytes.Bytes.new() }
+    let data = botlib.remove_project(c.call + 1, project, command)
+    submit(mut c, command, move data)
+}
+
+/// Rename the active thread.
+pub fn Client.rename_thread(mut c: Client, epoch: u64, command: str, title: str) -> std.bytes.Bytes {
+    if !ready(c, epoch, command) || title.is_empty() { return std.bytes.Bytes.new() }
+    let data = botlib.rename_thread(c.call + 1, c.thread, command, title)
+    submit(mut c, command, move data)
+}
+
+/// Archive or unarchive the active thread.
+pub fn Client.set_archived(mut c: Client, epoch: u64, command: str, archived: bool) -> std.bytes.Bytes {
+    if !ready(c, epoch, command) { return std.bytes.Bytes.new() }
+    let data = botlib.set_archived(c.call + 1, c.thread, command, archived)
+    submit(mut c, command, move data)
+}
+
+/// Change the active thread's model for subsequent turns.
+pub fn Client.set_model(mut c: Client, epoch: u64, command: str, spec: botlib.ModelSpec) -> std.bytes.Bytes {
+    if !ready(c, epoch, command) || spec.model.is_empty() { return std.bytes.Bytes.new() }
+    let data = botlib.set_model(c.call + 1, c.thread, command, spec)
+    submit(mut c, command, move data)
+}
+
+/// Change the active thread's permission mode for subsequent turns.
+pub fn Client.set_permission_mode(mut c: Client, epoch: u64, command: str, mode: str) -> std.bytes.Bytes {
+    if !ready(c, epoch, command)
+        || (mode != "approval_required" && mode != "auto_accept_edits" && mode != "auto" && mode != "full_access") {
+        return std.bytes.Bytes.new()
+    }
+    let data = botlib.set_permission_mode(c.call + 1, c.thread, command, mode)
+    submit(mut c, command, move data)
+}
+
+/// Order one task after another (or remove an ordering link) on a live operator client.
+pub fn Client.order_task(mut c: Client, epoch: u64, bot: str, command: str, spec: botlib.OrderSpec) -> std.bytes.Bytes {
+    if !operator_ready(c, epoch, command) || bot.is_empty() || spec.task.is_empty() || spec.after.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let data = botlib.order_task(c.call + 1, bot, command, spec)
+    submit_kind(mut c, command, "order_task", move data)
+}
+
+/// Hand off a task to a local or remote bot under daemon policy enforcement.
+pub fn Client.handoff_task(mut c: Client, epoch: u64, command: str, spec: botlib.HandoffSpec) -> std.bytes.Bytes {
+    if !operator_ready(c, epoch, command) || spec.to_bot.is_empty() || spec.prompt.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let data = botlib.handoff_task(c.call + 1, command, spec)
+    if !data.is_empty() {
+        c.handoff = HandoffResult {
+            state: "pending",
+            from_bot: spec.from_bot.clone(),
+            to_bot: spec.to_bot.clone(),
+            to_host: spec.to_host.clone(),
+            direction: spec.direction.clone(),
+            hops: spec.hops,
+        }
+    }
+    submit_kind(mut c, command, "handoff_task", move data)
+}
+
+/// Preview an outbound cross-server peer task send.
+pub fn Client.review_peer_send(mut c: Client, epoch: u64, spec: botlib.PeerSendSpec) -> std.bytes.Bytes {
+    if !c.live || c.epoch != epoch || c.host.role != "operator" || spec.parent.is_empty() || spec.command.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let data = botlib.review_peer_send(c.call + 1, spec)
+    if !data.is_empty() { c.peer_send_review = PeerSendReview { state: "pending" } }
+    register_rpc(mut c, "review_peer_send", move data)
+}
+
+/// Confirm and send a reviewed cross-server peer task.
+pub fn Client.send_peer_task(mut c: Client, epoch: u64, spec: botlib.PeerSendSpec) -> std.bytes.Bytes {
+    if !c.live || c.epoch != epoch || c.host.role != "operator"
+        || spec.parent.is_empty() || spec.command.is_empty() || spec.review.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let data = botlib.send_peer_task(c.call + 1, spec)
+    if !data.is_empty() { c.peer_sent = PeerSent { state: "pending" } }
+    register_rpc(mut c, "send_peer_task", move data)
+}
+
+/// Inspect an inbound cross-server peer task awaiting decision.
+pub fn Client.review_peer_task(mut c: Client, epoch: u64, task: str) -> std.bytes.Bytes {
+    if !c.live || c.epoch != epoch || c.host.role != "operator" || task.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let data = botlib.review_peer_task(c.call + 1, task)
+    if !data.is_empty() { c.peer_task_review = PeerTaskReview { state: "pending", task: task.clone() } }
+    register_rpc(mut c, "review_peer_task", move data)
+}
+
+/// Approve or reject an inbound cross-server peer task.
+pub fn Client.decide_peer_task(mut c: Client, epoch: u64, spec: botlib.PeerDecideSpec) -> std.bytes.Bytes {
+    if !c.live || c.epoch != epoch || c.host.role != "operator" || spec.task.is_empty() || spec.review.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let data = botlib.decide_peer_task(c.call + 1, spec)
+    if !data.is_empty() { c.peer_task_decision = PeerTaskDecision { state: "pending", task: spec.task.clone() } }
+    register_rpc(mut c, "decide_peer_task", move data)
+}
+
+/// Read the recorded decision status for an inbound cross-server peer task.
+pub fn Client.read_peer_decision(mut c: Client, epoch: u64, task: str) -> std.bytes.Bytes {
+    if !c.live || c.epoch != epoch || c.host.role != "operator" || task.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let data = botlib.read_peer_decision(c.call + 1, task)
+    if !data.is_empty() { c.peer_decision_status = PeerDecisionStatus { state: "pending", task: task.clone() } }
+    register_rpc(mut c, "read_peer_decision", move data)
+}
+
+/// Create a one-time pairing code for a new TCP device.
+pub fn Client.create_pairing_code(mut c: Client, epoch: u64, label: str, role: str) -> std.bytes.Bytes {
+    if !c.live || c.epoch != epoch || c.host.role != "operator" { return std.bytes.Bytes.new() }
+    let data = botlib.create_pairing_code(c.call + 1, label, role)
+    if !data.is_empty() { c.pairing_code = PairingCodeRead { state: "pending" } }
+    register_rpc(mut c, "create_pairing_code", move data)
+}
+
+/// List paired devices registered on this daemon.
+pub fn Client.list_devices(mut c: Client, epoch: u64) -> std.bytes.Bytes {
+    if !c.live || c.epoch != epoch || c.host.role != "operator" { return std.bytes.Bytes.new() }
+    let data = botlib.list_devices(c.call + 1)
+    if !data.is_empty() { c.devices = DevicesRead { state: "pending" } }
+    register_rpc(mut c, "list_devices", move data)
+}
+
+/// Revoke a paired device and close its open connections.
+pub fn Client.revoke_device(mut c: Client, epoch: u64, device: str) -> std.bytes.Bytes {
+    if !c.live || c.epoch != epoch || c.host.role != "operator" || device.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let data = botlib.revoke_device(c.call + 1, device)
+    if !data.is_empty() { c.device_revoked = DeviceRevoked { state: "pending", device: device.clone() } }
+    register_rpc(mut c, "revoke_device", move data)
+}
+
+/// Read the saved settings projection for a bot.
+pub fn Client.read_bot_settings(mut c: Client, epoch: u64, bot: str) -> std.bytes.Bytes {
+    if !c.live || c.epoch != epoch || c.host.role != "operator" || bot.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let data = botlib.read_bot_settings(c.call + 1, bot)
+    if !data.is_empty() { c.bot_settings = BotSettingsRead { state: "pending", bot: bot.clone() } }
+    register_rpc(mut c, "read_bot_settings", move data)
+}
+
+/// Save typed conditional bot setting edits against an expected revision.
+pub fn Client.save_bot_settings(mut c: Client, epoch: u64, bot: str, expected_revision: str, edits: Vec<botlib.BotSettingEdit>) -> std.bytes.Bytes {
+    if !c.live || c.epoch != epoch || c.host.role != "operator"
+        || bot.is_empty() || expected_revision.is_empty() || edits.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let data = botlib.save_bot_setting_edits(c.call + 1, bot, expected_revision, edits)
+    if !data.is_empty() { c.bot_settings.state = "saving" }
+    register_rpc(mut c, "save_bot_settings", move data)
+}
+
+priv fn rpc_reply(mut c: Client, rpc_kind: str, body: std.json.Value, code: str) {
+    if rpc_kind == "describe_server" {
+        if !code.is_empty() {
+            c.server_desc = ServerDescription { state: "error", error: code.clone() }
+            return
+        }
+        let .Some(desc) = parse_server_description(body) else {
+            failure(mut c, "malformed")
+            return
+        }
+        c.server_desc = desc
+        return
+    }
+    if rpc_kind == "contacts" {
+        if !code.is_empty() {
+            c.contacts = ContactsRead { state: "error", error: code.clone() }
+            return
+        }
+        let .Some(entries) = parse_contacts(body) else {
+            failure(mut c, "malformed")
+            return
+        }
+        c.contacts = ContactsRead { state: "ready", entries: entries, error: "" }
+        return
+    }
+    if rpc_kind == "review_peer_send" {
+        if !code.is_empty() {
+            c.peer_send_review = PeerSendReview { state: "error", error: code.clone() }
+            return
+        }
+        if botlib.text(body, "kind") != "peer_send_review" {
+            failure(mut c, "malformed")
+            return
+        }
+        c.peer_send_review = PeerSendReview {
+            state: "ready",
+            parent: botlib.text(body, "parent"),
+            command: botlib.text(body, "command"),
+            review: botlib.text(body, "review"),
+            summary: botlib.text(body, "summary"),
+        }
+        return
+    }
+    if rpc_kind == "send_peer_task" {
+        if !code.is_empty() {
+            c.peer_sent = PeerSent { state: "error", error: code.clone() }
+            return
+        }
+        if botlib.text(body, "kind") != "peer_sent" {
+            failure(mut c, "malformed")
+            return
+        }
+        c.peer_sent = PeerSent {
+            state: "ready",
+            parent: botlib.text(body, "parent"),
+            command: botlib.text(body, "command"),
+            task: botlib.text(body, "task"),
+        }
+        return
+    }
+    if rpc_kind == "review_peer_task" {
+        if !code.is_empty() {
+            c.peer_task_review.state = "error"
+            c.peer_task_review.error = code.clone()
+            return
+        }
+        if botlib.text(body, "kind") != "peer_task_review" {
+            failure(mut c, "malformed")
+            return
+        }
+        c.peer_task_review = PeerTaskReview {
+            state: "ready",
+            task: botlib.text(body, "task"),
+            review: botlib.text(body, "review"),
+            from: str_vec(botlib.field(body, "from")),
+            recipient: botlib.text(body, "recipient"),
+            title: botlib.text(body, "title"),
+            brief: botlib.text(body, "brief"),
+            parent: botlib.text(body, "parent"),
+        }
+        return
+    }
+    if rpc_kind == "decide_peer_task" {
+        if !code.is_empty() {
+            c.peer_task_decision.state = "error"
+            c.peer_task_decision.error = code.clone()
+            return
+        }
+        if botlib.text(body, "kind") != "peer_task_decision" {
+            failure(mut c, "malformed")
+            return
+        }
+        let .Some(approved) = botlib.field(body, "approved").as_bool() else {
+            failure(mut c, "malformed")
+            return
+        }
+        c.peer_task_decision = PeerTaskDecision {
+            state: "ready",
+            task: botlib.text(body, "task"),
+            approved: approved,
+        }
+        return
+    }
+    if rpc_kind == "read_peer_decision" {
+        if !code.is_empty() {
+            c.peer_decision_status.state = "error"
+            c.peer_decision_status.error = code.clone()
+            return
+        }
+        if botlib.text(body, "kind") != "peer_decision_status" {
+            failure(mut c, "malformed")
+            return
+        }
+        let .Some(approved) = botlib.field(body, "approved").as_bool() else {
+            failure(mut c, "malformed")
+            return
+        }
+        c.peer_decision_status = PeerDecisionStatus {
+            state: "ready",
+            task: botlib.text(body, "task"),
+            review: botlib.text(body, "review"),
+            approved: approved,
+            at: num(body, "at"),
+        }
+        return
+    }
+    if rpc_kind == "create_pairing_code" {
+        if !code.is_empty() {
+            c.pairing_code = PairingCodeRead { state: "error", error: code.clone() }
+            return
+        }
+        if botlib.text(body, "kind") != "pairing_code" || botlib.text(body, "code").is_empty() {
+            failure(mut c, "malformed")
+            return
+        }
+        c.pairing_code = PairingCodeRead {
+            state: "ready",
+            code: botlib.text(body, "code"),
+            fingerprint: botlib.text(body, "fingerprint"),
+            addresses: str_vec(botlib.field(body, "addresses")),
+            role: botlib.text(body, "role"),
+            expires_at: num(body, "expires_at"),
+            notice: botlib.text(body, "notice"),
+        }
+        return
+    }
+    if rpc_kind == "list_devices" {
+        if !code.is_empty() {
+            c.devices = DevicesRead { state: "error", error: code.clone() }
+            return
+        }
+        let raw_list = botlib.field(body, "devices")
+        if botlib.text(body, "kind") != "devices" || !raw_list.is_array() {
+            failure(mut c, "malformed")
+            return
+        }
+        let list: Vec<DeviceSummary> = []
+        for i in 0..raw_list.len() {
+            let d = raw_list.at(i) ?? .Null
+            list.push(DeviceSummary {
+                device: botlib.text(d, "device"),
+                label: botlib.text(d, "label"),
+                member: botlib.text(d, "member"),
+                role: botlib.text(d, "role"),
+                paired_at: num(d, "paired_at"),
+                last_seen: num(d, "last_seen"),
+                connections: num(d, "connections").to_u32(),
+            })
+        }
+        c.devices = DevicesRead { state: "ready", devices: list }
+        return
+    }
+    if rpc_kind == "revoke_device" {
+        if !code.is_empty() {
+            c.device_revoked.state = "error"
+            c.device_revoked.error = code.clone()
+            return
+        }
+        if botlib.text(body, "kind") != "device_revoked" {
+            failure(mut c, "malformed")
+            return
+        }
+        c.device_revoked = DeviceRevoked {
+            state: "ready",
+            device: botlib.text(body, "device"),
+            closed: num(body, "closed").to_u32(),
+        }
+        return
+    }
+    if rpc_kind == "read_bot_settings" {
+        if !code.is_empty() {
+            c.bot_settings.state = "error"
+            c.bot_settings.error = code.clone()
+            return
+        }
+        let settings = botlib.field(body, "settings")
+        if botlib.text(body, "kind") != "bot_settings" || !settings.is_object() {
+            failure(mut c, "malformed")
+            return
+        }
+        let av = botlib.field(settings, "avatar")
+        c.bot_settings = BotSettingsRead {
+            state: "ready",
+            bot: botlib.text(settings, "bot"),
+            revision: botlib.text(settings, "revision"),
+            description: botlib.text(settings, "description"),
+            avatar: if av.is_object() { botlib.text(av, "value") } else { "" },
+            avatar_choices: if av.is_object() { str_vec(botlib.field(av, "choices")) } else { [] },
+            atomic_description_avatar: botlib.field(settings, "atomic_description_avatar").as_bool() ?? false,
+            raw: settings,
+        }
+        return
+    }
+    if rpc_kind == "save_bot_settings" {
+        if !code.is_empty() {
+            c.bot_settings.state = "error"
+            c.bot_settings.error = code.clone()
+            return
+        }
+        if botlib.text(body, "kind") != "bot_settings_saved" {
+            failure(mut c, "malformed")
+            return
+        }
+        c.bot_settings.state = "saved"
+        c.bot_settings.error = ""
+    }
+}

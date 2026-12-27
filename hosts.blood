@@ -1,0 +1,258 @@
+/// Multi-host daemon registry and merged federated bot directory for 1..N `botd` servers
+/// (local workstation, NAS, cloud server, company machine).
+namespace botlib.hosts
+
+/// Connection lifecycle state for one configured `botd` host.
+@derive(Copy, Eq)
+pub enum ConnectionState {
+    Disconnected,
+    Connecting,
+    Connected,
+    Error,
+}
+
+/// Static configuration for registering one `botd` daemon in a `HostRegistry`.
+pub struct HostConfig {
+    pub alias: str,
+    pub role: str = "workstation",
+    pub endpoint: botlib.transport.Endpoint,
+}
+
+/// Runtime state and projected inventory snapshot for one registered `botd` daemon.
+pub struct HostEntry {
+    pub alias: str,
+    pub role: str = "workstation",
+    pub endpoint: botlib.transport.Endpoint,
+    pub state: ConnectionState = .Disconnected,
+    pub error: str = "",
+    pub server_name: str = "",
+    pub log_id: str = "",
+    pub bots: Vec<botlib.client.Bot> = [],
+    pub projects: Vec<botlib.client.Project> = [],
+    pub threads: Vec<botlib.client.Thread> = [],
+    pub tasks: Vec<botlib.client.Task> = [],
+    pub decisions: Vec<botlib.client.ShellDecision> = [],
+    pub agent_decisions: Vec<botlib.client.ShellAgentDecision> = [],
+}
+
+/// One bot entry tagged with the host alias and host role that owns or relays it.
+pub struct FederatedBot {
+    pub host_alias: str,
+    pub host_role: str,
+    pub bot: botlib.client.Bot,
+}
+
+/// Registry managing 1..N configured `botd` daemons and their federated directory.
+pub struct HostRegistry {
+    pub hosts: Vec<HostEntry> = [],
+}
+
+/// Create an empty multi-host registry.
+pub fn multi_host() -> HostRegistry {
+    HostRegistry {}
+}
+
+/// Create an empty multi-host registry.
+pub fn HostRegistry.new() -> HostRegistry {
+    HostRegistry {}
+}
+
+/// Register a new `botd` daemon. Rejects empty or duplicate aliases.
+pub fn HostRegistry.register(mut r: HostRegistry, config: HostConfig) -> bool {
+    if config.alias.is_empty() { return false }
+    for h in r.hosts {
+        if h.alias == config.alias { return false }
+    }
+    r.hosts.push(HostEntry {
+        alias: config.alias.clone(),
+        role: if config.role.is_empty() { "workstation" } else { config.role.clone() },
+        endpoint: config.endpoint.clone(),
+    })
+    true
+}
+
+/// Remove a registered daemon by alias.
+pub fn HostRegistry.remove(mut r: HostRegistry, alias: str) -> bool {
+    let before = r.hosts.len()
+    r.hosts.retain { h => h.alias != alias }
+    r.hosts.len() < before
+}
+
+/// Find a host entry by alias.
+pub fn HostRegistry.find(r: HostRegistry, alias: str) -> Option<HostEntry> {
+    for h in r.hosts {
+        if h.alias == alias { return .Some(h.clone()) }
+    }
+    .None
+}
+
+/// Update one host's connection state and error diagnostic.
+pub fn HostRegistry.set_state(mut r: HostRegistry, alias: str, state: ConnectionState, error: str) -> bool {
+    for i in 0..r.hosts.len() {
+        if r.hosts[i].alias == alias {
+            r.hosts[i].state = state
+            r.hosts[i].error = error.clone()
+            if state == .Disconnected || state == .Error {
+                for j in 0..r.hosts[i].bots.len() {
+                    r.hosts[i].bots[j].online = false
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Synchronize one host's state and inventory directly from a `botlib.client.Client`.
+pub fn HostRegistry.sync_client(mut r: HostRegistry, alias: str, c: botlib.client.Client) -> bool {
+    for i in 0..r.hosts.len() {
+        if r.hosts[i].alias == alias {
+            if c.closed {
+                r.hosts[i].state = if c.error.is_empty() { .Disconnected } else { .Error }
+                r.hosts[i].error = c.error.clone()
+                for j in 0..r.hosts[i].bots.len() {
+                    r.hosts[i].bots[j].online = false
+                }
+            } else if c.live {
+                r.hosts[i].state = .Connected
+                r.hosts[i].error = ""
+                r.hosts[i].server_name = c.host.server.clone()
+                r.hosts[i].log_id = c.host.log_id.clone()
+                r.hosts[i].bots = c.bots.clone()
+                r.hosts[i].projects = c.projects.clone()
+                r.hosts[i].threads = c.threads.clone()
+                r.hosts[i].tasks = c.tasks.clone()
+                r.hosts[i].decisions = c.shell_decisions.clone()
+                r.hosts[i].agent_decisions = c.agent_decisions.clone()
+            } else {
+                r.hosts[i].state = .Connecting
+                r.hosts[i].error = ""
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Synchronize one host's inventory directly from a `WorkspaceClient`'s shell projection.
+pub fn HostRegistry.sync_workspace(mut r: HostRegistry, alias: str, w: botlib.client.WorkspaceClient) -> bool {
+    for i in 0..r.hosts.len() {
+        if r.hosts[i].alias == alias {
+            if w.closed {
+                r.hosts[i].state = if w.error.is_empty() { .Disconnected } else { .Error }
+                r.hosts[i].error = w.error.clone()
+                for j in 0..r.hosts[i].bots.len() {
+                    r.hosts[i].bots[j].online = false
+                }
+            } else if w.shell.live {
+                r.hosts[i].state = .Connected
+                r.hosts[i].error = ""
+                r.hosts[i].server_name = w.host.server.clone()
+                r.hosts[i].log_id = w.host.log_id.clone()
+                r.hosts[i].bots = w.shell.bots.clone()
+                r.hosts[i].projects = w.shell.projects.clone()
+                r.hosts[i].threads = w.shell.threads.clone()
+                r.hosts[i].tasks = w.shell.tasks.clone()
+                r.hosts[i].decisions = w.shell.shell_decisions.clone()
+                r.hosts[i].agent_decisions = w.shell.agent_decisions.clone()
+            } else {
+                r.hosts[i].state = .Connecting
+                r.hosts[i].error = ""
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn merge_federated_bot(mut out: Vec<FederatedBot>, alias: str, role: str, host_up: bool, raw: botlib.client.Bot) {
+    let bot = raw.clone()
+    let eff_host = if bot.host.is_empty() { alias.clone() } else { bot.host.clone() }
+    bot.host = eff_host.clone()
+    if !host_up { bot.online = false }
+    let existing: Option<u64> = for idx in 0..out.len() {
+        if out[idx].bot.host == eff_host && out[idx].bot.name == bot.name {
+            break .Some(idx)
+        }
+    } else {
+        .None
+    }
+    if existing is .Some(idx) {
+        // Prefer the directly connected owner host over a relayed offline reference.
+        if alias == eff_host && host_up {
+            out[idx] = FederatedBot {
+                host_alias: alias.clone(),
+                host_role: role.clone(),
+                bot: bot,
+            }
+        }
+    } else {
+        out.push(FederatedBot {
+            host_alias: alias.clone(),
+            host_role: role.clone(),
+            bot: bot,
+        })
+    }
+}
+
+/// Produce the merged federated bot directory across all registered hosts.
+/// Deduplicates by `(effective_host, bot.name)`, preferring connected authoritative entries.
+pub fn HostRegistry.federated_bots(r: HostRegistry) -> Vec<FederatedBot> {
+    let out: Vec<FederatedBot> = []
+    for h in r.hosts {
+        let host_up = h.state == .Connected
+        for raw in h.bots {
+            merge_federated_bot(mut out, h.alias, h.role, host_up, raw)
+        }
+    }
+    out
+}
+
+/// Look up a federated bot by `(bot_name, host_alias)`. If `host_alias` is empty, matches the
+/// first online bot with `bot_name` (or first match if none are online).
+pub fn HostRegistry.find_bot(r: HostRegistry, bot_name: str, host_alias: str) -> Option<FederatedBot> {
+    let all = r.federated_bots()
+    let fallback: Option<FederatedBot> = .None
+    for entry in all {
+        if entry.bot.name != bot_name { continue }
+        if !host_alias.is_empty() {
+            if entry.host_alias == host_alias || entry.bot.host == host_alias {
+                return .Some(entry.clone())
+            }
+        } else if entry.bot.online {
+            return .Some(entry.clone())
+        } else if fallback is .None {
+            fallback = .Some(entry.clone())
+        }
+    }
+    fallback
+}
+
+/// Count how many registered hosts are currently connected.
+pub fn HostRegistry.connected_count(r: HostRegistry) -> u64 {
+    let n: u64 = 0
+    for h in r.hosts {
+        if h.state == .Connected { n += 1 }
+    }
+    n
+}
+
+/// Count total open harness decisions and agent decisions across all registered hosts.
+pub fn HostRegistry.pending_decision_count(r: HostRegistry) -> u64 {
+    let n: u64 = 0
+    for h in r.hosts {
+        n += h.decisions.len() + h.agent_decisions.len()
+    }
+    n
+}
+
+/// Collect all tasks across all registered hosts, each tagged with its host alias.
+pub fn HostRegistry.all_tasks(r: HostRegistry) -> Vec<(str, botlib.client.Task)> {
+    let out: Vec<(str, botlib.client.Task)> = []
+    for h in r.hosts {
+        for t in h.tasks {
+            out.push((h.alias.clone(), t.clone()))
+        }
+    }
+    out
+}

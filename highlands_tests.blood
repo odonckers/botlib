@@ -1,0 +1,173 @@
+namespace botlib.highlands
+
+priv fn in_stops(color: u32, stops: [u32]) -> bool {
+    for s in stops {
+        if s == color { return true }
+    }
+    false
+}
+
+test "highlands palette constants and semantic theme match canonical hex values" {
+    assert COL_BLACK == 0x06060bu32
+    assert COL_NIGHT == 0x08080eu32
+    assert COL_INK == 0x09080du32
+    assert COL_WATER_BOT == 0x0b0911u32
+    assert COL_RIDGE_FORE == 0x140b15u32
+    assert COL_DARK == 0x160c15u32
+    assert COL_DEEP == 0x170d18u32
+    assert COL_ECLIPSE_DARK == 0x1a0912u32
+    assert COL_RIDGE_DARK == 0x270e1au32
+    assert COL_WINE == 0x3e1021u32
+    assert COL_RIDGE_NEAR == 0x411228u32
+    assert COL_SKY_MID == 0x66132bu32
+    assert COL_RIDGE_MID == 0x70152fu32
+    assert COL_WATER_TOP == 0x791328u32
+    assert COL_CLAY == 0x801630u32
+    assert COL_CRIMSON == 0xab132eu32
+    assert COL_RIDGE_FAR == 0xad213bu32
+    assert COL_SKY_LOW == 0xcc233du32
+    assert COL_FIRE == 0xdc1f3au32
+    assert COL_RED == 0xff324cu32
+    assert COL_SKY_HORIZON == 0xff4350u32
+    assert COL_LIGHT == 0xff475eu32
+    assert COL_ROSE == 0xff6971u32
+    assert COL_WARM == 0xff947eu32
+    assert COL_PALE == 0xffac93u32
+    assert COL_SNOW == 0xffdad0u32
+    assert COL_IVORY == 0xfff3e8u32
+
+    let t = theme()
+    assert t.bg_canvas == COL_INK
+    assert t.bg_surface == COL_DARK
+    assert t.bg_elevated == COL_DEEP
+    assert t.bg_selected == COL_WINE
+    assert t.border_subtle == COL_RIDGE_DARK
+    assert t.border_active == COL_CLAY
+    assert t.accent_primary == COL_FIRE
+    assert t.accent_bright == COL_RED
+    assert t.accent_soft == COL_ROSE
+    assert t.text_primary == COL_IVORY
+    assert t.text_secondary == COL_SNOW
+    assert t.text_muted == COL_PALE
+    assert t.status_ok == COL_WARM
+    assert t.status_warn == COL_SKY_HORIZON
+    assert t.status_err == COL_RED
+
+    assert rgb_r(COL_FIRE) == 0xdcu8 && rgb_g(COL_FIRE) == 0x1fu8 && rgb_b(COL_FIRE) == 0x3au8
+}
+
+test "bayer4 and bayer8 cover exact bijective threshold ranges and tile periodically" {
+    let seen4: Vec<bool> = []
+    for _ in 0..16 { seen4.push(false) }
+    for y in 0u32..4u32 {
+        for x in 0u32..4u32 {
+            let v = bayer4(x, y)
+            assert v < 16u32
+            seen4[v.to_u64()] = true
+            assert bayer4(x + 4u32, y + 8u32) == v
+        }
+    }
+    for hit in seen4 { assert hit }
+
+    let seen8: Vec<bool> = []
+    for _ in 0..64 { seen8.push(false) }
+    for y in 0u32..8u32 {
+        for x in 0u32..8u32 {
+            let v = bayer8(x, y)
+            assert v < 64u32
+            seen8[v.to_u64()] = true
+            assert bayer8(x + 8u32, y + 16u32) == v
+        }
+    }
+    for hit in seen8 { assert hit }
+}
+
+test "dither_color_4x4 and 8x8 always return exact stops deterministically" {
+    let ramps = [ramp_sky(), ramp_surface(), ramp_crimson(), ramp_water()]
+    for ramp in ramps {
+        let view = ramp.view_of()
+        for pos in 0u32..=32u32 {
+            for y in 0u32..8u32 {
+                for x in 0u32..8u32 {
+                    let c4 = dither_color_4x4(x, y, pos, 32u32, view)
+                    let c8 = dither_color_8x8(x, y, pos, 32u32, view)
+                    assert in_stops(c4, view)
+                    assert in_stops(c8, view)
+                    assert c4 == dither_color_4x4(x, y, pos, 32u32, view)
+                    assert c8 == dither_color_8x8(x, y, pos, 32u32, view)
+                }
+            }
+        }
+        assert dither_color_4x4(1u32, 2u32, 0u32, 32u32, view) == ramp[0]
+        assert dither_color_4x4(1u32, 2u32, 32u32, 32u32, view) == ramp[ramp.len() - 1]
+        assert dither_color_8x8(3u32, 5u32, 0u32, 32u32, view) == ramp[0]
+        assert dither_color_8x8(3u32, 5u32, 32u32, 32u32, view) == ramp[ramp.len() - 1]
+    }
+}
+
+test "spatial Bayer pattern transitions monotonically across span" {
+    let pair: Vec<u32> = [COL_INK, COL_FIRE]
+    let prev_b: u32 = 0u32
+    for pos in 0u32..=16u32 {
+        let count_b: u32 = 0u32
+        for y in 0u32..4u32 {
+            for x in 0u32..4u32 {
+                let c = dither_color_4x4(x, y, pos, 16u32, pair.view_of())
+                let p = dither_pair_4x4(x, y, pos, 16u32, COL_INK, COL_FIRE)
+                assert c == p
+                if c == COL_FIRE { count_b += 1u32 }
+            }
+        }
+        assert count_b >= prev_b
+        assert count_b == pos
+        prev_b = count_b
+    }
+
+    // 50% midpoint produces exact 8/16 split with spatial variation
+    let mid_hits: u32 = 0u32
+    for y in 0u32..4u32 {
+        for x in 0u32..4u32 {
+            if dither_pair_4x4(x, y, 50u32, 100u32, COL_DARK, COL_RED) == COL_RED {
+                mid_hits += 1u32
+            }
+        }
+    }
+    assert mid_hits == 8u32
+}
+
+test "dither_shade_4x4 and terminal_dither_cell honor TrueColor, C256, C16, and Mono invariants" {
+    let sky = ramp_sky()
+    assert dither_shade_4x4(0u32, 0u32, 0u32, 100u32) == " "
+    assert dither_shade_4x4(0u32, 0u32, 100u32, 100u32) == "█"
+    let saw_mid = false
+    for pos in 1u32..100u32 {
+        let g = dither_shade_4x4(pos, pos, pos, 100u32)
+        assert g == " " || g == "░" || g == "▒" || g == "▓" || g == "█"
+        if g == "░" || g == "▒" || g == "▓" { saw_mid = true }
+    }
+    assert saw_mid
+
+    for pos in 0u32..=20u32 {
+        for y in 0u32..4u32 {
+            for x in 0u32..4u32 {
+                let tc = terminal_dither_cell(x, y, pos, 20u32, sky.view_of(), .TrueColor)
+                assert tc.glyph == "▀"
+                let .Some(tfg) = tc.fg else { assert false; return }
+                let .Some(tbg) = tc.bg else { assert false; return }
+                assert in_stops(tfg, sky.view_of()) && in_stops(tbg, sky.view_of())
+
+                let c256 = terminal_dither_cell(x, y, pos, 20u32, sky.view_of(), .C256)
+                assert c256 == tc
+
+                let c16 = terminal_dither_cell(x, y, pos, 20u32, sky.view_of(), .C16)
+                let .Some(cfg) = c16.fg else { assert false; return }
+                let .Some(cbg) = c16.bg else { assert false; return }
+                assert in_stops(cfg, sky.view_of()) && cbg == sky[0]
+
+                let mono = terminal_dither_cell(x, y, pos, 20u32, sky.view_of(), .Mono)
+                assert mono.fg is .None && mono.bg is .None
+                assert mono.glyph == dither_shade_4x4(x, y, pos, 20u32)
+            }
+        }
+    }
+}

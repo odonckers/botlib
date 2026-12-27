@@ -1,0 +1,68 @@
+namespace botlib.hosts
+
+priv const LOG_WS: str = "00000000-0000-4000-8000-000000000010"
+priv const LOG_NAS: str = "00000000-0000-4000-8000-000000000020"
+priv const BOT_CHIEF: str = "00000000-0000-4000-8000-000000000011"
+priv const BOT_OPS: str = "00000000-0000-4000-8000-000000000021"
+priv const THR_1: str = "00000000-0000-4000-8000-000000000012"
+
+test "HostRegistry manages multiple hosts, tracks connection states, and builds federated bot directory" {
+    let reg = multi_host()
+    assert !reg.register(HostConfig { alias: "", role: "workstation", endpoint: .Unix { path: "/tmp/a.sock" } })
+    assert reg.register(HostConfig { alias: "workstation", role: "workstation", endpoint: .Unix { path: "/tmp/ws.sock" } })
+    assert !reg.register(HostConfig { alias: "workstation", role: "workstation", endpoint: .Unix { path: "/tmp/ws.sock" } })
+    assert reg.register(HostConfig {
+        alias: "nas",
+        role: "nas",
+        endpoint: .Tcp { target: botlib.transport.TcpEndpoint { host: "10.0.0.5", port: 4141 } },
+    })
+    assert reg.register(HostConfig {
+        alias: "cloud",
+        role: "cloud",
+        endpoint: .Bridge { program: "ssh", args: ["cloud-box", "botd", "stdio"] },
+    })
+    assert reg.hosts.len() == 3 && reg.connected_count() == 0
+
+    // Sync workstation client (has local chief + offline relayed reference to ops@nas).
+    let ws = botlib.client.shell("workstation")
+    assert !ws.start().is_empty()
+    let _ = ws.feed(botlib.frame("{\"type\":\"hello\",\"protocol\":1,\"server\":\"workstation\",\"role\":\"operator\",\"log_id\":\"$LOG_WS\",\"heartbeat_ms\":1000}").view_of())
+    let ws_snap = "{\"type\":\"snapshot\",\"subscription\":1,\"sequence\":1,\"body\":{\"kind\":\"shell\",\"projects\":[],\"bots\":[{\"id\":\"$BOT_CHIEF\",\"name\":\"chief\",\"role\":\"lead\",\"online\":true},{\"id\":\"relayed-ops\",\"name\":\"ops\",\"host\":\"nas\",\"role\":\"worker\",\"online\":false}],\"threads\":[],\"tasks\":[{\"id\":\"t-ws\",\"bot\":\"$BOT_CHIEF\",\"title\":\"Plan\",\"phase\":\"working\",\"doing\":\"thinking\",\"needs_user\":false}],\"decisions\":[{\"request\":\"r-1\",\"thread\":\"$THR_1\",\"project\":\"$LOG_WS\",\"turn\":\"u-1\",\"details\":{\"kind\":\"approval\",\"summary\":\"Ok\"}}],\"agent_decisions\":[]}}"
+    let _ = ws.feed(botlib.frame(ws_snap).view_of())
+    assert reg.sync_client("workstation", ws)
+    assert reg.connected_count() == 1 && reg.pending_decision_count() == 1
+
+    // Sync NAS client (authoritative online ops@nas).
+    let nas = botlib.client.shell("nas")
+    assert !nas.start().is_empty()
+    let _ = nas.feed(botlib.frame("{\"type\":\"hello\",\"protocol\":1,\"server\":\"nas\",\"role\":\"operator\",\"log_id\":\"$LOG_NAS\",\"heartbeat_ms\":1000}").view_of())
+    let nas_snap = "{\"type\":\"snapshot\",\"subscription\":1,\"sequence\":1,\"body\":{\"kind\":\"shell\",\"projects\":[],\"bots\":[{\"id\":\"$BOT_OPS\",\"name\":\"ops\",\"host\":\"nas\",\"role\":\"worker\",\"online\":true}],\"threads\":[],\"tasks\":[{\"id\":\"t-nas\",\"bot\":\"$BOT_OPS\",\"title\":\"Backup\",\"phase\":\"working\",\"doing\":\"copying\",\"needs_user\":true,\"from_bot\":\"chief\",\"from_host\":\"workstation\",\"to_bot\":\"ops\",\"to_host\":\"nas\",\"direction\":\"cross_server\",\"hops\":1}],\"decisions\":[],\"agent_decisions\":[{\"decision\":\"ad-1\",\"thread\":\"$THR_1\",\"project\":\"$LOG_NAS\",\"kind\":\"decision\",\"question\":\"Confirm?\",\"options\":[\"yes\"]}]}}"
+    let _ = nas.feed(botlib.frame(nas_snap).view_of())
+    assert reg.sync_client("nas", nas)
+    assert reg.connected_count() == 2 && reg.pending_decision_count() == 2
+
+    // Cloud host in error state.
+    assert reg.set_state("cloud", .Error, "timeout")
+    let .Some(cloud_entry) = reg.find("cloud") else { assert false; return }
+    assert cloud_entry.state == .Error && cloud_entry.error == "timeout"
+
+    // Federated bot directory deduplicates ops@nas in favor of the authoritative connected NAS entry.
+    let dir = reg.federated_bots()
+    assert dir.len() == 2
+    let .Some(chief) = reg.find_bot("chief", "workstation") else { assert false; return }
+    assert chief.host_alias == "workstation" && chief.host_role == "workstation" && chief.bot.online
+
+    let .Some(ops) = reg.find_bot("ops", "nas") else { assert false; return }
+    assert ops.host_alias == "nas" && ops.host_role == "nas" && ops.bot.id == BOT_OPS && ops.bot.online
+
+    assert reg.all_tasks().len() == 2
+
+    // Disconnecting NAS marks ops offline cleanly.
+    nas.lost()
+    assert reg.sync_client("nas", nas)
+    assert reg.connected_count() == 1
+    let .Some(ops_off) = reg.find_bot("ops", "nas") else { assert false; return }
+    assert !ops_off.bot.online
+
+    assert reg.remove("cloud") && reg.hosts.len() == 2
+}

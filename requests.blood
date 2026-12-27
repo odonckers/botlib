@@ -1,12 +1,39 @@
 namespace botlib
 
+/// Subscription scope for `attach_after`.
+pub enum SubscribeScope {
+    Shell,
+    Thread { thread: str },
+}
+
+/// Subscribe to a shell or thread scope, optionally resuming after a prior sequence cursor.
+pub fn attach_after(call: u64, sub: u64, scope: SubscribeScope, after: Option<u64>) -> std.bytes.Bytes {
+    let target = match scope {
+        .Shell => "{\"kind\":\"shell\"}",
+        .Thread { thread } => {
+            if thread.is_empty() { return std.bytes.Bytes.new() }
+            let id = std.json.encode(thread)
+            "{\"kind\":\"thread\",\"thread\":$id}"
+        },
+    }
+    let body = "{\"method\":\"subscribe\",\"subscription\":$sub,\"target\":$target"
+    if after is .Some(seq) {
+        if seq > 0 {
+            body.push(",\"after\":$seq")
+        }
+    }
+    body.push("}")
+    let out = frame("{\"type\":\"request\",\"id\":$call,\"body\":$body}")
+    if scope is .Thread { .. } && !out.is_empty() {
+        let grant = credit(sub)
+        out.push_bytes(grant.view_of())
+    }
+    out
+}
+
 /// Subscribe without a cursor to get an authoritative thread snapshot.
 pub fn attach(call: u64, sub: u64, thread: str) -> std.bytes.Bytes {
-    let id = std.json.encode(thread)
-    let out = frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"subscribe\",\"subscription\":$sub,\"target\":{\"kind\":\"thread\",\"thread\":$id}}}")
-    let grant = credit(sub)
-    out.push_bytes(grant.view_of())
-    out
+    attach_after(call, sub, .Thread { thread: thread.clone() }, .None)
 }
 
 /// Replenish streaming credit before the last grant runs out.
@@ -306,4 +333,233 @@ pub fn revoke_device(call: u64, device: str) -> std.bytes.Bytes {
     if device.is_empty() { return std.bytes.Bytes.new() }
     let d = std.json.encode(device)
     frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"revoke_device\",\"device\":$d}}")
+}
+
+/// Start a Wire v1 peer-daemon session authenticated with peer host alias and bearer token.
+pub fn hello_with_peer(peer_host: str, token: str) -> std.bytes.Bytes {
+    if peer_host.is_empty() || token.is_empty() { return std.bytes.Bytes.new() }
+    let h = std.json.encode(peer_host)
+    let t = std.json.encode(token)
+    frame("{\"type\":\"hello\",\"protocol\":1,\"client\":\"botlib-blood 0.1.0\",\"peer_host\":$h,\"token\":$t}")
+}
+
+/// List local and federated bot contacts visible to this connection.
+pub fn list_contacts(call: u64) -> std.bytes.Bytes {
+    frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"list_contacts\"}}")
+}
+
+/// Resolve one bot contact by address (`name@host`) or local bot name.
+pub fn resolve_contact(call: u64, address: str) -> std.bytes.Bytes {
+    if address.is_empty() { return std.bytes.Bytes.new() }
+    let a = std.json.encode(address)
+    frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"resolve_contact\",\"address\":$a}}")
+}
+
+/// Parameters for creating a project via `project_command`.
+pub struct ProjectCreateSpec {
+    pub project: str,
+    pub root: str,
+    pub title: str,
+}
+
+/// Parameters for renaming a project via `project_command`.
+pub struct ProjectRenameSpec {
+    pub project: str,
+    pub title: str,
+}
+
+/// Create a project via `project_command`.
+pub fn create_project(call: u64, command: str, spec: ProjectCreateSpec) -> std.bytes.Bytes {
+    if spec.project.is_empty() || command.is_empty() || spec.root.is_empty() || spec.title.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let r = std.json.encode(spec.root)
+    let t = std.json.encode(spec.title)
+    project_command(call, spec.project, command, "{\"type\":\"create\",\"root\":$r,\"title\":$t}")
+}
+
+/// Rename an existing project via `project_command`.
+pub fn rename_project(call: u64, command: str, spec: ProjectRenameSpec) -> std.bytes.Bytes {
+    if spec.project.is_empty() || command.is_empty() || spec.title.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let t = std.json.encode(spec.title)
+    project_command(call, spec.project, command, "{\"type\":\"rename\",\"title\":$t}")
+}
+
+/// Mark a project as trusted or untrusted via `project_command`.
+pub fn trust_project(call: u64, project: str, command: str, trusted: bool) -> std.bytes.Bytes {
+    if project.is_empty() || command.is_empty() { return std.bytes.Bytes.new() }
+    let kind = if trusted { "trust" } else { "untrust" }
+    project_command(call, project, command, "{\"type\":\"$kind\"}")
+}
+
+/// Remove a project via `project_command`.
+pub fn remove_project(call: u64, project: str, command: str) -> std.bytes.Bytes {
+    if project.is_empty() || command.is_empty() { return std.bytes.Bytes.new() }
+    project_command(call, project, command, r#"{"type":"remove"}"#)
+}
+
+/// Model choice for `set_model`.
+pub struct ModelSpec {
+    pub model: str,
+    pub options: Map<str, str> = Map.new(),
+}
+
+/// Change a thread's model for subsequent turns.
+pub fn set_model(call: u64, thread: str, command: str, spec: ModelSpec) -> std.bytes.Bytes {
+    if thread.is_empty() || command.is_empty() || spec.model.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let m = std.json.encode(spec.model)
+    let opts = std.json.encode(spec.options)
+    command_frame(call, thread, command, "{\"type\":\"set_model\",\"model\":{\"model\":$m,\"options\":$opts}}")
+}
+
+/// Parameters for local or cross-server bot task handoff.
+pub struct HandoffSpec {
+    pub from_bot: str = "",
+    pub to_bot: str,
+    pub to_host: str = "",
+    pub direction: str = "lateral",
+    pub prompt: str,
+    pub title: str = "",
+    pub parent_task: str = "",
+    pub project: str = "",
+    pub hops: u32 = 0,
+}
+
+/// Hand off a task to a local or cross-server bot under daemon policy enforcement.
+pub fn handoff_task(call: u64, command: str, spec: HandoffSpec) -> std.bytes.Bytes {
+    if command.is_empty() || spec.to_bot.is_empty() || spec.prompt.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let c = std.json.encode(command)
+    let tb = std.json.encode(spec.to_bot)
+    let dir = std.json.encode(if spec.direction.is_empty() { "lateral" } else { spec.direction })
+    let p = std.json.encode(spec.prompt)
+    let body = "{\"method\":\"handoff_task\",\"command_id\":$c,\"to_bot\":$tb,\"direction\":$dir,\"prompt\":$p"
+    if !spec.from_bot.is_empty() {
+        let fb = std.json.encode(spec.from_bot)
+        body.push(",\"from_bot\":$fb")
+    }
+    if !spec.to_host.is_empty() {
+        let th = std.json.encode(spec.to_host)
+        body.push(",\"to_host\":$th")
+    }
+    if !spec.title.is_empty() {
+        let t = std.json.encode(spec.title)
+        body.push(",\"title\":$t")
+    }
+    if !spec.parent_task.is_empty() {
+        let pt = std.json.encode(spec.parent_task)
+        body.push(",\"parent_task\":$pt")
+    }
+    if !spec.project.is_empty() {
+        let proj = project_selector(spec.project)
+        body.push(",\"project\":$proj")
+    }
+    if spec.hops > 0u32 {
+        body.push(",\"hops\":${spec.hops}")
+    }
+    body.push("}")
+    frame("{\"type\":\"request\",\"id\":$call,\"body\":$body}")
+}
+
+/// Parameters for `review_peer_send` and `send_peer_task`.
+pub struct PeerSendSpec {
+    pub parent: str,
+    pub command: str,
+    pub review: str = "",
+}
+
+/// Parameters for `decide_peer_task`.
+pub struct PeerDecideSpec {
+    pub task: str,
+    pub review: str,
+    pub approve: bool,
+}
+
+/// Preview an outbound cross-server peer task send before confirming it.
+pub fn review_peer_send(call: u64, spec: PeerSendSpec) -> std.bytes.Bytes {
+    if spec.parent.is_empty() || spec.command.is_empty() { return std.bytes.Bytes.new() }
+    let p = std.json.encode(spec.parent)
+    let c = std.json.encode(spec.command)
+    frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"review_peer_send\",\"parent\":$p,\"command\":$c}}")
+}
+
+/// Confirm and send a reviewed outbound cross-server peer task.
+pub fn send_peer_task(call: u64, spec: PeerSendSpec) -> std.bytes.Bytes {
+    if spec.parent.is_empty() || spec.command.is_empty() || spec.review.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let p = std.json.encode(spec.parent)
+    let c = std.json.encode(spec.command)
+    let r = std.json.encode(spec.review)
+    frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"send_peer_task\",\"parent\":$p,\"command\":$c,\"review\":$r}}")
+}
+
+/// Inspect an inbound cross-server peer task awaiting operator decision.
+pub fn review_peer_task(call: u64, task: str) -> std.bytes.Bytes {
+    if task.is_empty() { return std.bytes.Bytes.new() }
+    let t = std.json.encode(task)
+    frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"review_peer_task\",\"task\":$t}}")
+}
+
+/// Approve or reject an inbound cross-server peer task.
+pub fn decide_peer_task(call: u64, spec: PeerDecideSpec) -> std.bytes.Bytes {
+    if spec.task.is_empty() || spec.review.is_empty() { return std.bytes.Bytes.new() }
+    let t = std.json.encode(spec.task)
+    let r = std.json.encode(spec.review)
+    let flag = if spec.approve { "true" } else { "false" }
+    frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"decide_peer_task\",\"task\":$t,\"review\":$r,\"approve\":$flag}}")
+}
+
+/// Read the recorded decision status for an inbound peer task.
+pub fn read_peer_decision(call: u64, task: str) -> std.bytes.Bytes {
+    if task.is_empty() { return std.bytes.Bytes.new() }
+    let t = std.json.encode(task)
+    frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"read_peer_decision\",\"task\":$t}}")
+}
+
+/// One typed conditional bot setting edit (`BotSettingEdit`).
+pub enum BotSettingEdit {
+    SetDescription { value: str },
+    ClearDescription,
+    SetAvatar { value: str },
+    ClearAvatar,
+}
+
+/// Encode typed bot setting edits to a Wire v1 JSON array string.
+pub fn encode_bot_setting_edits(edits: Vec<BotSettingEdit>) -> str {
+    if edits.is_empty() { return "" }
+    let out = "["
+    let first = true
+    for edit in edits {
+        if !first { out.push(",") }
+        first = false
+        match edit {
+            .SetDescription { value } => {
+                let v = std.json.encode(value)
+                out.push("{\"op\":\"set_description\",\"value\":$v}")
+            },
+            .ClearDescription => out.push(r#"{"op":"clear_description"}"#),
+            .SetAvatar { value } => {
+                let v = std.json.encode(value)
+                out.push("{\"op\":\"set_avatar\",\"value\":$v}")
+            },
+            .ClearAvatar => out.push(r#"{"op":"clear_avatar"}"#),
+        }
+    }
+    out.push("]")
+    out
+}
+
+/// Save typed conditional bot setting edits against an expected revision.
+pub fn save_bot_setting_edits(call: u64, bot: str, expected_revision: str, edits: Vec<BotSettingEdit>) -> std.bytes.Bytes {
+    let edits_json = encode_bot_setting_edits(edits)
+    if bot.is_empty() || expected_revision.is_empty() || edits_json.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    save_bot_settings(call, bot, expected_revision, edits_json)
 }

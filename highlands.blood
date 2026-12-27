@@ -1,0 +1,217 @@
+/// Pure Blood Hudson Highlands palette, semantic roles, discrete ramps, and
+/// deterministic ordered Bayer dither kernels. Zero UI/TUI/terminal deps.
+namespace botlib.highlands
+
+// Canonical Hudson Highlands palette — exact hex match to botd/site/highlands-ui/pixels.blood
+pub const COL_BLACK: u32 = 0x06060bu32
+pub const COL_NIGHT: u32 = 0x08080eu32
+pub const COL_INK: u32 = 0x09080du32
+pub const COL_WATER_BOT: u32 = 0x0b0911u32
+pub const COL_RIDGE_FORE: u32 = 0x140b15u32
+pub const COL_DARK: u32 = 0x160c15u32
+pub const COL_DEEP: u32 = 0x170d18u32
+pub const COL_ECLIPSE_DARK: u32 = 0x1a0912u32
+pub const COL_RIDGE_DARK: u32 = 0x270e1au32
+pub const COL_WINE: u32 = 0x3e1021u32
+pub const COL_RIDGE_NEAR: u32 = 0x411228u32
+pub const COL_SKY_MID: u32 = 0x66132bu32
+pub const COL_RIDGE_MID: u32 = 0x70152fu32
+pub const COL_WATER_TOP: u32 = 0x791328u32
+pub const COL_CLAY: u32 = 0x801630u32
+pub const COL_CRIMSON: u32 = 0xab132eu32
+pub const COL_RIDGE_FAR: u32 = 0xad213bu32
+pub const COL_SKY_LOW: u32 = 0xcc233du32
+pub const COL_FIRE: u32 = 0xdc1f3au32
+pub const COL_RED: u32 = 0xff324cu32
+pub const COL_SKY_HORIZON: u32 = 0xff4350u32
+pub const COL_LIGHT: u32 = 0xff475eu32
+pub const COL_ROSE: u32 = 0xff6971u32
+pub const COL_WARM: u32 = 0xff947eu32
+pub const COL_PALE: u32 = 0xffac93u32
+pub const COL_SNOW: u32 = 0xffdad0u32
+pub const COL_IVORY: u32 = 0xfff3e8u32
+
+/// Semantic color roles derived from the Hudson Highlands palette.
+@derive(Copy, Eq)
+pub struct HighlandsTheme {
+    pub bg_canvas: u32 = COL_INK,
+    pub bg_surface: u32 = COL_DARK,
+    pub bg_elevated: u32 = COL_DEEP,
+    pub bg_selected: u32 = COL_WINE,
+    pub border_subtle: u32 = COL_RIDGE_DARK,
+    pub border_active: u32 = COL_CLAY,
+    pub accent_primary: u32 = COL_FIRE,
+    pub accent_bright: u32 = COL_RED,
+    pub accent_soft: u32 = COL_ROSE,
+    pub text_primary: u32 = COL_IVORY,
+    pub text_secondary: u32 = COL_SNOW,
+    pub text_muted: u32 = COL_PALE,
+    pub status_ok: u32 = COL_WARM,
+    pub status_warn: u32 = COL_SKY_HORIZON,
+    pub status_err: u32 = COL_RED,
+}
+
+/// Default Hudson Highlands semantic theme.
+pub fn theme() -> HighlandsTheme {
+    HighlandsTheme {}
+}
+
+/// Extract red channel (0..255) from a 24-bit RGB hex value.
+pub fn rgb_r(hex: u32) -> u8 {
+    ((hex >> 16u32) & 0xffu32).to_u8()
+}
+
+/// Extract green channel (0..255) from a 24-bit RGB hex value.
+pub fn rgb_g(hex: u32) -> u8 {
+    ((hex >> 8u32) & 0xffu32).to_u8()
+}
+
+/// Extract blue channel (0..255) from a 24-bit RGB hex value.
+pub fn rgb_b(hex: u32) -> u8 {
+    (hex & 0xffu32).to_u8()
+}
+
+/// Canonical discrete sky ramp (dark ink to crimson horizon).
+pub fn ramp_sky() -> Vec<u32> {
+    [COL_INK, COL_RIDGE_DARK, COL_WINE, COL_SKY_MID, COL_SKY_LOW, COL_SKY_HORIZON]
+}
+
+/// Canonical discrete surface ramp for chrome and panels.
+pub fn ramp_surface() -> Vec<u32> {
+    [COL_INK, COL_DARK, COL_DEEP, COL_RIDGE_DARK]
+}
+
+/// Canonical discrete crimson accent ramp.
+pub fn ramp_crimson() -> Vec<u32> {
+    [COL_DEEP, COL_WINE, COL_CLAY, COL_CRIMSON, COL_FIRE, COL_RED]
+}
+
+/// Canonical discrete water reflection ramp.
+pub fn ramp_water() -> Vec<u32> {
+    [COL_WATER_BOT, COL_DARK, COL_RIDGE_DARK, COL_WINE, COL_WATER_TOP]
+}
+
+priv fn bayer2(x: u32, y: u32) -> u32 {
+    let bx = x & 1u32
+    let by = y & 1u32
+    if by == 0u32 {
+        if bx == 0u32 { 0u32 } else { 2u32 }
+    } else {
+        if bx == 0u32 { 3u32 } else { 1u32 }
+    }
+}
+
+/// Deterministic 4x4 ordered Bayer threshold in 0..15.
+pub fn bayer4(x: u32, y: u32) -> u32 {
+    4u32 * bayer2(x & 1u32, y & 1u32) + bayer2((x >> 1u32) & 1u32, (y >> 1u32) & 1u32)
+}
+
+/// Deterministic 8x8 ordered Bayer threshold in 0..63.
+pub fn bayer8(x: u32, y: u32) -> u32 {
+    4u32 * bayer4(x & 3u32, y & 3u32) + bayer2((x >> 2u32) & 1u32, (y >> 2u32) & 1u32)
+}
+
+priv fn dither_color(pos: u32, span: u32, stops: [u32], levels: u64, threshold: u32) -> u32 {
+    if stops.is_empty() { return COL_INK }
+    let count = stops.len()
+    if count == 1 { return stops[0] }
+    if span == 0u32 || pos == 0u32 { return stops[0] }
+    if pos >= span { return stops[count - 1] }
+    let segments = count - 1
+    let scaled = (pos.to_u64() * segments * levels) / span.to_u64()
+    let idx = scaled / levels
+    if idx >= segments { return stops[count - 1] }
+    let frac = (scaled % levels).to_u32()
+    if frac > threshold { stops[idx + 1] } else { stops[idx] }
+}
+
+/// Select an exact stop color from `stops` using a deterministic 4x4 Bayer matrix.
+/// Never interpolates intermediate RGB values.
+pub fn dither_color_4x4(x: u32, y: u32, pos: u32, span: u32, stops: [u32]) -> u32 {
+    dither_color(pos, span, stops, 16u64, bayer4(x, y))
+}
+
+/// Select an exact stop color from `stops` using a deterministic 8x8 Bayer matrix.
+/// Never interpolates intermediate RGB values.
+pub fn dither_color_8x8(x: u32, y: u32, pos: u32, span: u32, stops: [u32]) -> u32 {
+    dither_color(pos, span, stops, 64u64, bayer8(x, y))
+}
+
+/// Dither directly between two exact colors using a deterministic 4x4 Bayer matrix.
+pub fn dither_pair_4x4(x: u32, y: u32, pos: u32, span: u32, color_a: u32, color_b: u32) -> u32 {
+    if span == 0u32 || pos == 0u32 { return color_a }
+    if pos >= span { return color_b }
+    let frac = ((pos.to_u64() * 16u64) / span.to_u64()).to_u32()
+    if frac > bayer4(x, y) { color_b } else { color_a }
+}
+
+priv fn shade_glyph(idx: u64) -> str {
+    if idx == 0 {
+        " "
+    } else if idx == 1 {
+        "░"
+    } else if idx == 2 {
+        "▒"
+    } else if idx == 3 {
+        "▓"
+    } else {
+        "█"
+    }
+}
+
+/// Deterministic ordered 4x4 Bayer shade block (" ", "░", "▒", "▓", "█").
+pub fn dither_shade_4x4(x: u32, y: u32, pos: u32, span: u32) -> str {
+    if span == 0u32 || pos == 0u32 { return " " }
+    if pos >= span { return "█" }
+    let scaled = (pos.to_u64() * 4u64 * 16u64) / span.to_u64()
+    let idx = scaled / 16u64
+    if idx >= 4 { return "█" }
+    let frac = (scaled % 16u64).to_u32()
+    let chosen = if frac > bayer4(x, y) { idx + 1 } else { idx }
+    shade_glyph(chosen)
+}
+
+/// Terminal color capability mode for `terminal_dither_cell`.
+@derive(Copy, Eq)
+pub enum ColorMode {
+    TrueColor,
+    C256,
+    C16,
+    Mono,
+}
+
+/// One terminal cell emitted by `terminal_dither_cell`.
+/// On `ColorMode.Mono`, both `fg` and `bg` are guaranteed `.None`.
+@derive(Eq)
+pub struct TerminalCell {
+    pub glyph: str,
+    pub fg: Option<u32>,
+    pub bg: Option<u32>,
+}
+
+/// Produce one deterministic dithered terminal cell for the given color depth.
+/// - `TrueColor` / `C256`: upper half-block `"▀"` with top `(x, 2*y)` and bottom `(x, 2*y+1)` subpixels.
+/// - `C16`: ordered shade block with discrete stop foreground and base stop background.
+/// - `Mono`: ordered shade block with `fg: .None, bg: .None` (zero ANSI color escape codes).
+pub fn terminal_dither_cell(x: u32, y: u32, pos: u32, span: u32, stops: [u32], mode: ColorMode) -> TerminalCell {
+    match mode {
+        .TrueColor | .C256 => {
+            let top = dither_color_4x4(x, y.wrapping_mul(2u32), pos, span, stops)
+            let bot = dither_color_4x4(x, y.wrapping_mul(2u32).wrapping_add(1u32), pos, span, stops)
+            TerminalCell { glyph: "▀", fg: .Some(top), bg: .Some(bot) }
+        },
+        .C16 => {
+            let glyph = dither_shade_4x4(x, y, pos, span)
+            let fg = dither_color_4x4(x, y, pos, span, stops)
+            let bg = if stops.is_empty() { COL_INK } else { stops[0] }
+            TerminalCell { glyph: glyph, fg: .Some(fg), bg: .Some(bg) }
+        },
+        .Mono => {
+            TerminalCell {
+                glyph: dither_shade_4x4(x, y, pos, span),
+                fg: .None,
+                bg: .None,
+            }
+        },
+    }
+}

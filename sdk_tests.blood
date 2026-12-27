@@ -1,0 +1,344 @@
+namespace botlib.client
+
+priv fn sdk_decode(bytes: std.bytes.Bytes) -> Vec<botlib.Frame> {
+    let reader = botlib.Reader.new()
+    let frames = reader.read(bytes.view_of())
+    assert !reader.failed && reader.complete()
+    frames
+}
+
+priv fn sdk_connect(mut c: Client, high_water: u64) -> Vec<botlib.Frame> {
+    assert !c.start().is_empty()
+    let hw = if high_water > 0 { ",\"high_water\":$high_water" } else { "" }
+    let out = receive(mut c, "{\"type\":\"hello\",\"protocol\":1,\"server\":\"workstation\",\"role\":\"operator\",\"log_id\":\"$LOG\",\"heartbeat_ms\":1000$hw}")
+    sdk_decode(out)
+}
+
+test "attach_after encodes shell and thread scopes with optional cursor" {
+    let f1 = sdk_decode(botlib.attach_after(1, 2, .Shell, .None))
+    assert f1.len() == 1
+    let b1 = botlib.field(f1[0].value, "body")
+    assert botlib.text(b1, "method") == "subscribe"
+    assert botlib.text(botlib.field(b1, "target"), "kind") == "shell"
+    assert b1.get_view("after") is .None
+
+    let f2 = sdk_decode(botlib.attach_after(2, 3, .Shell, .Some(42)))
+    assert f2.len() == 1
+    assert num(botlib.field(f2[0].value, "body"), "after") == 42
+
+    let f3 = sdk_decode(botlib.attach_after(3, 4, .Thread { thread: "t-1" }, .Some(99)))
+    assert f3.len() == 2
+    let b3 = botlib.field(f3[0].value, "body")
+    assert botlib.text(botlib.field(b3, "target"), "kind") == "thread"
+    assert botlib.text(botlib.field(b3, "target"), "thread") == "t-1"
+    assert num(b3, "after") == 99
+    assert f3[1].kind == "credit"
+}
+
+test "cursor resume sends after on reconnect, resumes incrementally, and resets on resync" {
+    let c = open("t")
+    let sub1 = sdk_connect(mut c, 10)
+    assert botlib.field(sub1[0].value, "body").get_view("after") is .None
+    let snap = r#"{"type":"snapshot","subscription":1,"sequence":10,"body":{"kind":"thread","stream":{"id":"t","version":4,"thread":{"id":"t","title":"init","model":{"model":"claude-sonnet"},"permission_mode":"approval_required","archived":false,"turns":[{"id":"u","state":{"phase":"running"}}],"items":[],"requests":[]}}}}"#
+    assert receive(mut c, snap).is_empty()
+    assert c.live && c.sequence == 10 && c.last_sequence == 10
+
+    // Disconnect preserves last_sequence while dropping live authority.
+    c.lost()
+    assert !c.live && c.items.is_empty() && c.last_sequence == 10
+
+    // Reconnect with high_water >= last_sequence sends `after: 10`.
+    let sub2 = sdk_connect(mut c, 12)
+    assert num(botlib.field(sub2[0].value, "body"), "after") == 10
+
+    // Server confirms `subscribed { resumed: true }`, restoring state at seq 10.
+    assert receive(mut c, r#"{"type":"response","id":1,"body":{"kind":"subscribed","resumed":true}}"#).is_empty()
+    assert c.live && c.sequence == 10 && c.title == "init" && c.model == "claude-sonnet"
+
+    // Incremental event at seq 11 folds directly onto resumed state.
+    let ev = r#"{"type":"event","subscription":1,"previous":10,"sequence":11,"body":{"kind":"thread","version":5,"event":{"type":"thread_renamed","title":"resumed-title"}}}"#
+    assert receive(mut c, ev).is_empty()
+    assert c.live && c.sequence == 11 && c.last_sequence == 11 && c.title == "resumed-title"
+
+    // Resync clears last_sequence and requests a fresh snapshot without `after`.
+    let resync_out = sdk_decode(receive(mut c, r#"{"type":"resync","subscription":1,"reason":"compacted"}"#))
+    assert !c.live && c.last_sequence == 0
+    assert resync_out.len() == 2
+    assert botlib.field(resync_out[0].value, "body").get_view("after") is .None
+
+    // Fresh snapshot restores live state on subscription 2.
+    let fresh = r#"{"type":"snapshot","subscription":2,"sequence":20,"body":{"kind":"thread","stream":{"id":"t","version":9,"thread":{"id":"t","title":"fresh","turns":[],"items":[],"requests":[]}}}}"#
+    assert receive(mut c, fresh).is_empty()
+    assert c.live && c.sequence == 20 && c.last_sequence == 20 && c.title == "fresh"
+
+    // Reconnect when high_water < last_sequence drops stale cursor and omits `after`.
+    c.lost()
+    let sub3 = sdk_connect(mut c, 15)
+    assert botlib.field(sub3[0].value, "body").get_view("after") is .None
+}
+
+test "server hello parses paired credentials and high_water and rejects malformed paired" {
+    let c = open("t")
+    assert !c.start().is_empty()
+    let out = receive(mut c, r#"{"type":"hello","protocol":1,"server":"nas","role":"operator","log_id":"log-1","heartbeat_ms":5000,"high_water":42,"paired":{"device":"laptop","token":"bdt_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","proof":"srv-proof"}}"#)
+    assert !out.is_empty() && !c.closed
+    assert (c.host.high_water ?? 0) == 42
+    let .Some(paired) = c.host.paired else { assert false; return }
+    assert paired.device == "laptop" && paired.proof == "srv-proof" && paired.token.starts_with("bdt_")
+
+    let bad = open("t")
+    assert !bad.start().is_empty()
+    let _ = receive(mut bad, r#"{"type":"hello","protocol":1,"server":"nas","role":"operator","log_id":"log-1","heartbeat_ms":5000,"paired":{"device":"laptop"}}"#)
+    assert bad.closed && bad.error == "malformed"
+}
+
+test "shell projection projects tasks, handoff metadata, bots, decisions, and agent decisions" {
+    let c = shell("local")
+    let sub = sdk_connect(mut c, 5)
+    assert botlib.text(botlib.field(botlib.field(sub[0].value, "body"), "target"), "kind") == "shell"
+
+    let snap = "{\"type\":\"snapshot\",\"subscription\":1,\"sequence\":5,\"body\":{\"kind\":\"shell\",\"projects\":[{\"id\":\"$LOG\",\"title\":\"botd\"}],\"bots\":[{\"id\":\"$BOT\",\"name\":\"chief\",\"description\":\"lead\",\"standing_thread\":\"$THREAD\",\"host\":\"workstation\",\"role\":\"lead\",\"online\":true},{\"id\":\"remote-nas-ops\",\"name\":\"ops\",\"description\":\"nas ops\",\"host\":\"nas\",\"role\":\"worker\",\"online\":false}],\"threads\":[{\"id\":\"$THREAD\",\"bot\":\"$BOT\",\"project\":\"$LOG\",\"title\":\"standing\",\"archived\":false}],\"tasks\":[{\"id\":\"task-1\",\"bot\":\"$BOT\",\"project\":\"$LOG\",\"title\":\"Sync backups\",\"phase\":\"working\",\"doing\":\"running rsync\",\"open_decisions\":1,\"needs_user\":true,\"from_bot\":\"chief\",\"from_host\":\"workstation\",\"to_bot\":\"ops\",\"to_host\":\"nas\",\"direction\":\"cross_server\",\"hops\":1}],\"decisions\":[{\"request\":\"req-1\",\"thread\":\"$THREAD\",\"project\":\"$LOG\",\"turn\":\"u-1\",\"task\":\"task-1\",\"raised_at\":100,\"details\":{\"kind\":\"approval\",\"summary\":\"Run deploy\"}}],\"agent_decisions\":[{\"decision\":\"dec-1\",\"thread\":\"$THREAD\",\"project\":\"$LOG\",\"kind\":\"decision\",\"question\":\"Proceed?\",\"options\":[\"yes\",\"no\"],\"task\":\"task-1\",\"raised_at\":101}]}}"
+    assert receive(mut c, snap).is_empty()
+    assert c.live && c.last_sequence == 5
+    assert c.bots.len() == 2
+    assert c.bots[0].host == "workstation" && c.bots[0].role == "lead" && c.bots[0].online
+    assert c.bots[1].host == "nas" && c.bots[1].role == "worker" && !c.bots[1].online
+    assert c.tasks.len() == 1
+    assert c.tasks[0].from_bot == "chief" && c.tasks[0].from_host == "workstation"
+    assert c.tasks[0].to_bot == "ops" && c.tasks[0].to_host == "nas"
+    assert c.tasks[0].direction == "cross_server" && c.tasks[0].hops == 1u32
+    assert c.tasks[0].open_decisions == 1 && c.tasks[0].needs_user
+    assert c.shell_decisions.len() == 1 && c.shell_decisions[0].summary == "Run deploy"
+    assert c.agent_decisions.len() == 1 && c.agent_decisions[0].question == "Proceed?"
+
+    // Live incremental changes for tasks, decisions, and agent_decisions.
+    let ev = "{\"type\":\"event\",\"subscription\":1,\"previous\":5,\"sequence\":6,\"body\":{\"kind\":\"shell\",\"changes\":[{\"kind\":\"task_upserted\",\"task\":{\"id\":\"task-2\",\"bot\":\"$BOT\",\"title\":\"Audit\",\"phase\":\"queued\",\"doing\":\"\",\"open_decisions\":0,\"needs_user\":false,\"from_bot\":\"chief\",\"to_bot\":\"reviewer\",\"direction\":\"lateral\",\"hops\":2}},{\"kind\":\"task_removed\",\"task\":\"task-1\"},{\"kind\":\"decision_closed\",\"request\":\"req-1\"},{\"kind\":\"decision_opened\",\"decision\":{\"request\":\"req-2\",\"thread\":\"$THREAD\",\"project\":\"$LOG\",\"turn\":\"u-2\",\"details\":{\"kind\":\"approval\",\"summary\":\"Approve push\"}}},{\"kind\":\"agent_decision_closed\",\"decision\":\"dec-1\"},{\"kind\":\"agent_decision_opened\",\"decision\":{\"decision\":\"dec-2\",\"thread\":\"$THREAD\",\"project\":\"$LOG\",\"kind\":\"attention\",\"question\":\"Review handoff\",\"options\":[\"ok\"]}}]}}"
+    assert receive(mut c, ev).is_empty()
+    assert c.sequence == 6 && c.last_sequence == 6
+    assert c.tasks.len() == 1 && c.tasks[0].id == "task-2" && c.tasks[0].hops == 2u32
+    assert c.shell_decisions.len() == 1 && c.shell_decisions[0].request == "req-2"
+    assert c.agent_decisions.len() == 1 && c.agent_decisions[0].decision == "dec-2"
+
+    // Pure ShellSnapshot & ShellEvent parsers match.
+    let ev_frames = sdk_decode(botlib.frame(ev))
+    let .Some(parsed_ev) = parse_shell_event(ev_frames[0]) else { assert false; return }
+    assert parsed_ev.sequence == 6 && parsed_ev.changes.len() == 6
+
+    // Shell Resync cleanly resets and re-subscribes without `after`.
+    let resync = sdk_decode(receive(mut c, r#"{"type":"resync","subscription":1,"reason":"lagged"}"#))
+    assert !c.live && c.tasks.is_empty() && c.shell_decisions.is_empty() && c.agent_decisions.is_empty()
+    assert resync.len() == 1 && botlib.field(resync[0].value, "body").get_view("after") is .None
+}
+
+test "thread projection folds turn_primed, model_set, permission_mode_set, archive, usage, decisions, and tasks without resync" {
+    let c = open("t")
+    connect(mut c)
+    let snap = r#"{"type":"snapshot","subscription":1,"sequence":1,"body":{"kind":"thread","stream":{"id":"t","version":1,"thread":{"id":"t","title":"work","model":{"model":"m1"},"permission_mode":"approval_required","archived":false,"turns":[{"id":"u1","state":{"phase":"starting"}}],"items":[],"requests":[]}}}}"#
+    assert receive(mut c, snap).is_empty()
+    assert c.live && c.model == "m1" && c.permission_mode == "approval_required" && !c.archived
+
+    // 1. turn_primed (normal)
+    assert receive(mut c, r#"{"type":"event","subscription":1,"previous":1,"sequence":2,"body":{"kind":"thread","version":2,"event":{"type":"turn_primed","turn":"u1","priming":{"decision_id":"pm-1","context_hash":"sha256:abc","item_count":4,"degraded":false,"warning":""}}}}"#).is_empty()
+    assert c.live && c.version == 2
+    let .Some(p1) = c.last_priming else { assert false; return }
+    assert p1.turn == "u1" && p1.decision_id == "pm-1" && p1.context_hash == "sha256:abc" && p1.item_count == 4 && !p1.degraded
+
+    // 2. turn_primed (degraded)
+    assert receive(mut c, r#"{"type":"event","subscription":1,"previous":2,"sequence":3,"body":{"kind":"thread","version":3,"event":{"type":"turn_primed","turn":"u1","decision_id":"","context_hash":"","item_count":0,"degraded":true,"warning":"memd offline"}}}"#).is_empty()
+    assert c.live && c.version == 3
+    let .Some(p2) = c.last_priming else { assert false; return }
+    assert p2.degraded && p2.warning == "memd offline"
+
+    // 3. model_set + permission_mode_set + thread_archived + thread_unarchived
+    assert receive(mut c, r#"{"type":"event","subscription":1,"previous":3,"sequence":4,"body":{"kind":"thread","version":4,"event":{"type":"model_set","model":{"model":"claude-opus"}}}}"#).is_empty()
+    assert c.live && c.model == "claude-opus"
+
+    assert receive(mut c, r#"{"type":"event","subscription":1,"previous":4,"sequence":5,"body":{"kind":"thread","version":5,"event":{"type":"permission_mode_set","mode":"auto"}}}"#).is_empty()
+    assert c.live && c.permission_mode == "auto"
+
+    assert receive(mut c, r#"{"type":"event","subscription":1,"previous":5,"sequence":6,"body":{"kind":"thread","version":6,"event":{"type":"thread_archived"}}}"#).is_empty()
+    assert c.live && c.archived
+
+    assert receive(mut c, r#"{"type":"event","subscription":1,"previous":6,"sequence":7,"body":{"kind":"thread","version":7,"event":{"type":"thread_unarchived"}}}"#).is_empty()
+    assert c.live && !c.archived
+
+    // 4. usage_recorded
+    assert receive(mut c, r#"{"type":"event","subscription":1,"previous":7,"sequence":8,"body":{"kind":"thread","version":8,"event":{"type":"usage_recorded","turn":"u1","usage":{"input_tokens":1200,"output_tokens":350,"cache_read_tokens":800,"cache_write_tokens":100}}}}"#).is_empty()
+    assert c.live && c.usage.input_tokens == 1200 && c.usage.output_tokens == 350 && c.usage.cache_read_tokens == 800
+
+    // 5. decision_raised -> decision_answered (without resync)
+    assert receive(mut c, r#"{"type":"event","subscription":1,"previous":8,"sequence":9,"body":{"kind":"thread","version":9,"event":{"type":"decision_raised","decision":"d1","question":"Ship?","options":["ship","hold"]}}}"#).is_empty()
+    assert c.live && c.pending.len() == 1 && c.pending[0].id == "d1" && c.pending[0].agent
+
+    assert receive(mut c, r#"{"type":"event","subscription":1,"previous":9,"sequence":10,"body":{"kind":"thread","version":10,"event":{"type":"decision_answered","decision":"d1","answer":{"kind":"choose","option":"ship"}}}}"#).is_empty()
+    assert c.live && c.pending.is_empty() && c.decisions.len() == 1 && c.decisions[0].option == "ship"
+
+    // 6. task_* event folds cleanly without resync
+    assert receive(mut c, r#"{"type":"event","subscription":1,"previous":10,"sequence":11,"body":{"kind":"thread","version":11,"event":{"type":"task_upserted","task":{"id":"tk-1","title":"Deploy","phase":"working","doing":"testing","needs_user":false,"from_bot":"lead","to_bot":"ops","direction":"downward","hops":1}}}}"#).is_empty()
+    assert c.live && c.version == 11 && c.tasks.len() == 1 && c.tasks[0].to_bot == "ops"
+}
+
+test "WorkspaceClient maintains concurrent shell inventory and switchable active thread" {
+    let w = workspace("local", "t-1")
+    assert !w.start().is_empty()
+    let sub_bytes = w.feed(botlib.frame("{\"type\":\"hello\",\"protocol\":1,\"server\":\"ws\",\"role\":\"operator\",\"log_id\":\"$LOG\",\"heartbeat_ms\":1000,\"high_water\":20}").view_of())
+    let sub_frames = sdk_decode(sub_bytes)
+    // Expect: subscribe shell (sub 1), subscribe thread t-1 (sub 2), credit (sub 2).
+    assert sub_frames.len() == 3
+    assert botlib.text(botlib.field(botlib.field(sub_frames[0].value, "body"), "target"), "kind") == "shell"
+    assert botlib.text(botlib.field(botlib.field(sub_frames[1].value, "body"), "target"), "thread") == "t-1"
+    assert sub_frames[2].kind == "credit"
+
+    let sh_snap = "{\"type\":\"snapshot\",\"subscription\":1,\"sequence\":10,\"body\":{\"kind\":\"shell\",\"projects\":[{\"id\":\"$LOG\",\"title\":\"botd\"}],\"bots\":[{\"id\":\"$BOT\",\"name\":\"chief\",\"host\":\"ws\",\"role\":\"lead\",\"online\":true}],\"threads\":[{\"id\":\"$THREAD\",\"project\":\"$LOG\",\"title\":\"session-1\",\"archived\":false}],\"tasks\":[],\"decisions\":[],\"agent_decisions\":[]}}"
+    assert w.feed(botlib.frame(sh_snap).view_of()).is_empty()
+    assert w.shell_live() && !w.thread_live() && w.shell.bots.len() == 1
+
+    let th_snap = r#"{"type":"snapshot","subscription":2,"sequence":11,"body":{"kind":"thread","stream":{"id":"t-1","version":1,"thread":{"id":"t-1","title":"first","turns":[{"id":"u1","state":{"phase":"running"}}],"items":[],"requests":[]}}}}"#
+    assert w.feed(botlib.frame(th_snap).view_of()).is_empty()
+    assert w.shell_live() && w.thread_live() && w.thread.title == "first"
+
+    // Switch active thread without dropping shell subscription!
+    let switch_frames = sdk_decode(w.select_thread("t-2"))
+    assert switch_frames.len() == 3
+    assert botlib.text(botlib.field(switch_frames[0].value, "body"), "method") == "unsubscribe"
+    assert num(botlib.field(switch_frames[0].value, "body"), "subscription") == 2
+    assert botlib.text(botlib.field(botlib.field(switch_frames[1].value, "body"), "target"), "thread") == "t-2"
+    assert num(botlib.field(switch_frames[1].value, "body"), "subscription") == 3
+    assert w.shell_live() && !w.thread_live()
+
+    // Shell event still applies while switching thread, and new thread snapshot goes live on sub 3.
+    let sh_ev = "{\"type\":\"event\",\"subscription\":1,\"previous\":10,\"sequence\":12,\"body\":{\"kind\":\"shell\",\"changes\":[{\"kind\":\"task_upserted\",\"task\":{\"id\":\"tk-9\",\"title\":\"Check\",\"phase\":\"queued\",\"doing\":\"\",\"needs_user\":false}}]}}"
+    assert w.feed(botlib.frame(sh_ev).view_of()).is_empty()
+    assert w.shell.tasks.len() == 1 && w.shell.tasks[0].id == "tk-9"
+
+    let th2_snap = r#"{"type":"snapshot","subscription":3,"sequence":13,"body":{"kind":"thread","stream":{"id":"t-2","version":1,"thread":{"id":"t-2","title":"second","turns":[],"items":[],"requests":[]}}}}"#
+    assert w.feed(botlib.frame(th2_snap).view_of()).is_empty()
+    assert w.shell_live() && w.thread_live() && w.thread.title == "second"
+}
+
+test "typed Client APIs encode and parse describe_server, contacts, handoff, peer tasks, projects, devices, and bot settings" {
+    let c = open("t")
+    connect(mut c)
+    snapshot(mut c)
+
+    // describe_server
+    let req_desc = sdk_decode(c.describe_server(c.epoch, ""))
+    assert botlib.text(botlib.field(req_desc[0].value, "body"), "method") == "describe_server"
+    let desc_id = num(req_desc[0].value, "id")
+    let desc_resp = "{\"type\":\"response\",\"id\":$desc_id,\"body\":{\"kind\":\"server\",\"name\":\"workstation\",\"host_role\":\"workstation\",\"default_bot\":\"chief\",\"asks\":\"/asks\",\"profiles\":[{\"profile\":\"claude\",\"capabilities\":{\"enforcement\":\"native\",\"permission_modes\":[\"approval_required\",\"auto\"],\"features\":[\"streaming\"]}}],\"defaults\":{\"profile\":\"claude\",\"model\":{\"model\":\"sonnet\"},\"permission_mode\":\"approval_required\"},\"peers\":[{\"name\":\"nas\",\"endpoint\":\"tcp://10.0.0.5:4141\",\"role\":\"nas\",\"allow_outbound\":true,\"allow_inbound\":false,\"allowed_directions\":[\"cross_server\"],\"allowed_bots\":[\"ops\"]}],\"bot_policies\":[{\"name\":\"chief\",\"id\":\"$BOT\",\"role\":\"lead\",\"host\":\"workstation\",\"reports_to\":\"operator\",\"handoff_to\":[\"reviewer\"],\"cross_server_to\":[\"ops@nas\"],\"max_hops\":4}]}}"
+    assert receive(mut c, desc_resp).is_empty()
+    assert c.server_desc.state == "ready" && c.server_desc.host_role == "workstation" && c.server_desc.default_bot == "chief"
+    assert c.server_desc.peers.len() == 1 && c.server_desc.peers[0].name == "nas" && c.server_desc.peers[0].allow_outbound
+    assert c.server_desc.bot_policies.len() == 1 && c.server_desc.bot_policies[0].cross_server_to[0] == "ops@nas"
+
+    // list_contacts & resolve_contact
+    let req_lc = sdk_decode(c.list_contacts(c.epoch))
+    assert botlib.text(botlib.field(req_lc[0].value, "body"), "method") == "list_contacts"
+    let lc_id = num(req_lc[0].value, "id")
+    assert receive(mut c, "{\"type\":\"response\",\"id\":$lc_id,\"body\":{\"kind\":\"contacts\",\"entries\":[{\"id\":\"$BOT\",\"name\":\"chief\",\"host\":\"workstation\",\"role\":\"lead\",\"online\":true,\"allowed_directions\":[\"lateral\",\"downward\"]},{\"id\":\"rem-1\",\"name\":\"ops\",\"host\":\"nas\",\"role\":\"worker\",\"online\":true,\"allowed_directions\":[\"cross_server\"]}]}}").is_empty()
+    assert c.contacts.state == "ready" && c.contacts.entries.len() == 2
+    assert c.contacts.entries[1].host == "nas" && c.contacts.entries[1].allowed_directions[0] == "cross_server"
+
+    let req_rc = sdk_decode(c.resolve_contact(c.epoch, "ops@nas"))
+    assert botlib.text(botlib.field(req_rc[0].value, "body"), "address") == "ops@nas"
+
+    // handoff_task
+    let req_ho = sdk_decode(c.handoff_task(c.epoch, "cmd-ho", botlib.HandoffSpec {
+        from_bot: "chief", to_bot: "ops", to_host: "nas", direction: "cross_server", prompt: "Verify backup", title: "Backup check", hops: 1u32,
+    }))
+    let ho_body = botlib.field(req_ho[0].value, "body")
+    assert botlib.text(ho_body, "method") == "handoff_task"
+    assert botlib.text(ho_body, "to_bot") == "ops" && botlib.text(ho_body, "to_host") == "nas"
+    let ho_id = num(req_ho[0].value, "id")
+    assert receive(mut c, "{\"type\":\"response\",\"id\":$ho_id,\"body\":{\"kind\":\"task_handed_off\",\"task\":\"tk-ho-1\",\"from_bot\":\"chief\",\"from_host\":\"workstation\",\"to_bot\":\"ops\",\"to_host\":\"nas\",\"direction\":\"cross_server\",\"hops\":1,\"status\":\"dispatched\"}}").is_empty()
+    assert c.handoff.state == "ready" && c.handoff.task == "tk-ho-1" && c.handoff.status == "dispatched"
+
+    // peer send/review/decide/read_decision
+    let req_rps = sdk_decode(c.review_peer_send(c.epoch, botlib.PeerSendSpec { parent: "p-1", command: "c-1" }))
+    let rps_id = num(req_rps[0].value, "id")
+    assert receive(mut c, "{\"type\":\"response\",\"id\":$rps_id,\"body\":{\"kind\":\"peer_send_review\",\"parent\":\"p-1\",\"command\":\"c-1\",\"review\":\"rev-1\",\"summary\":\"Send to ops@nas\"}}").is_empty()
+    assert c.peer_send_review.state == "ready" && c.peer_send_review.review == "rev-1"
+
+    let req_spt = sdk_decode(c.send_peer_task(c.epoch, botlib.PeerSendSpec { parent: "p-1", command: "c-1", review: "rev-1" }))
+    let spt_id = num(req_spt[0].value, "id")
+    assert receive(mut c, "{\"type\":\"response\",\"id\":$spt_id,\"body\":{\"kind\":\"peer_sent\",\"parent\":\"p-1\",\"command\":\"c-1\",\"task\":\"pt-1\"}}").is_empty()
+    assert c.peer_sent.state == "ready" && c.peer_sent.task == "pt-1"
+
+    let req_rpt = sdk_decode(c.review_peer_task(c.epoch, "pt-1"))
+    let rpt_id = num(req_rpt[0].value, "id")
+    assert receive(mut c, "{\"type\":\"response\",\"id\":$rpt_id,\"body\":{\"kind\":\"peer_task_review\",\"task\":\"pt-1\",\"review\":\"rev-2\",\"from\":[\"chief@workstation\"],\"recipient\":\"ops@nas\",\"title\":\"Backup\",\"brief\":\"Verify\"}}").is_empty()
+    assert c.peer_task_review.state == "ready" && c.peer_task_review.recipient == "ops@nas"
+
+    let req_dpt = sdk_decode(c.decide_peer_task(c.epoch, botlib.PeerDecideSpec { task: "pt-1", review: "rev-2", approve: true }))
+    let dpt_id = num(req_dpt[0].value, "id")
+    assert receive(mut c, "{\"type\":\"response\",\"id\":$dpt_id,\"body\":{\"kind\":\"peer_task_decision\",\"task\":\"pt-1\",\"approved\":true}}").is_empty()
+    assert c.peer_task_decision.state == "ready" && c.peer_task_decision.approved
+
+    let req_rpd = sdk_decode(c.read_peer_decision(c.epoch, "pt-1"))
+    let rpd_id = num(req_rpd[0].value, "id")
+    assert receive(mut c, "{\"type\":\"response\",\"id\":$rpd_id,\"body\":{\"kind\":\"peer_decision_status\",\"task\":\"pt-1\",\"review\":\"rev-2\",\"approved\":true,\"at\":999}}").is_empty()
+    assert c.peer_decision_status.state == "ready" && c.peer_decision_status.at == 999
+
+    // pairing_code, list_devices, revoke_device
+    let req_pc = sdk_decode(c.create_pairing_code(c.epoch, "ipad", "operator"))
+    let pc_id = num(req_pc[0].value, "id")
+    assert receive(mut c, "{\"type\":\"response\",\"id\":$pc_id,\"body\":{\"kind\":\"pairing_code\",\"code\":\"AAAA-BBBB-CCCC-DDDD\",\"fingerprint\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"addresses\":[\"127.0.0.1:4141\"],\"role\":\"operator\",\"expires_at\":12345,\"notice\":\"Operator access\"}}").is_empty()
+    assert c.pairing_code.state == "ready" && c.pairing_code.code == "AAAA-BBBB-CCCC-DDDD"
+
+    let req_ld = sdk_decode(c.list_devices(c.epoch))
+    let ld_id = num(req_ld[0].value, "id")
+    assert receive(mut c, "{\"type\":\"response\",\"id\":$ld_id,\"body\":{\"kind\":\"devices\",\"devices\":[{\"device\":\"ipad\",\"label\":\"My iPad\",\"member\":\"me@ws\",\"role\":\"operator\",\"paired_at\":100,\"connections\":1}]}}").is_empty()
+    assert c.devices.state == "ready" && c.devices.devices.len() == 1 && c.devices.devices[0].device == "ipad"
+
+    let req_rd = sdk_decode(c.revoke_device(c.epoch, "ipad"))
+    let rd_id = num(req_rd[0].value, "id")
+    assert receive(mut c, "{\"type\":\"response\",\"id\":$rd_id,\"body\":{\"kind\":\"device_revoked\",\"device\":\"ipad\",\"closed\":1}}").is_empty()
+    assert c.device_revoked.state == "ready" && c.device_revoked.closed == 1u32
+
+    // read_bot_settings & save_bot_settings
+    let req_rbs = sdk_decode(c.read_bot_settings(c.epoch, BOT))
+    let rbs_id = num(req_rbs[0].value, "id")
+    assert receive(mut c, "{\"type\":\"response\",\"id\":$rbs_id,\"body\":{\"kind\":\"bot_settings\",\"settings\":{\"bot\":\"$BOT\",\"revision\":\"rev-9\",\"description\":\"Chief bot\"}}}").is_empty()
+    assert c.bot_settings.state == "ready" && c.bot_settings.revision == "rev-9"
+
+    let req_sbs = sdk_decode(c.save_bot_settings(c.epoch, BOT, "rev-9", [.SetDescription { value: "Updated" }]))
+    let sbs_id = num(req_sbs[0].value, "id")
+    assert receive(mut c, "{\"type\":\"response\",\"id\":$sbs_id,\"body\":{\"kind\":\"bot_settings_saved\"}}").is_empty()
+    assert c.bot_settings.state == "saved"
+
+    // Thread & project commands + order_task
+    let req_ren = sdk_decode(c.rename_thread(c.epoch, "c-ren", "New Title"))
+    assert botlib.text(botlib.field(botlib.field(req_ren[0].value, "body"), "command"), "type") == "rename"
+    assert receive(mut c, "{\"type\":\"response\",\"id\":${num(req_ren[0].value, "id")},\"body\":{\"kind\":\"outcome\",\"result\":\"accepted\",\"events\":1}}").is_empty()
+
+    let req_mod = sdk_decode(c.set_model(c.epoch, "c-mod", botlib.ModelSpec { model: "claude-opus" }))
+    assert botlib.text(botlib.field(botlib.field(req_mod[0].value, "body"), "command"), "type") == "set_model"
+    assert receive(mut c, "{\"type\":\"response\",\"id\":${num(req_mod[0].value, "id")},\"body\":{\"kind\":\"outcome\",\"result\":\"accepted\",\"events\":1}}").is_empty()
+
+    let req_pm = sdk_decode(c.set_permission_mode(c.epoch, "c-pm", "auto"))
+    assert botlib.text(botlib.field(botlib.field(req_pm[0].value, "body"), "command"), "type") == "set_permission_mode"
+    assert receive(mut c, "{\"type\":\"response\",\"id\":${num(req_pm[0].value, "id")},\"body\":{\"kind\":\"outcome\",\"result\":\"accepted\",\"events\":1}}").is_empty()
+
+    let req_ar = sdk_decode(c.set_archived(c.epoch, "c-ar", true))
+    assert botlib.text(botlib.field(botlib.field(req_ar[0].value, "body"), "command"), "type") == "set_archived"
+    assert receive(mut c, "{\"type\":\"response\",\"id\":${num(req_ar[0].value, "id")},\"body\":{\"kind\":\"outcome\",\"result\":\"accepted\",\"events\":1}}").is_empty()
+
+    let req_ord = sdk_decode(c.order_task(c.epoch, BOT, "c-ord", botlib.OrderSpec { task: "t2", after: "t1" }))
+    assert botlib.text(botlib.field(botlib.field(req_ord[0].value, "body"), "command"), "command") == "order_task"
+    assert receive(mut c, "{\"type\":\"response\",\"id\":${num(req_ord[0].value, "id")},\"body\":{\"kind\":\"outcome\",\"result\":\"accepted\",\"events\":1}}").is_empty()
+
+    let req_cp = sdk_decode(c.create_project(c.epoch, "c-cp", botlib.ProjectCreateSpec { project: LOG, root: "/work/app", title: "App" }))
+    assert botlib.text(botlib.field(botlib.field(req_cp[0].value, "body"), "command"), "type") == "create"
+    assert receive(mut c, "{\"type\":\"response\",\"id\":${num(req_cp[0].value, "id")},\"body\":{\"kind\":\"outcome\",\"result\":\"accepted\",\"events\":1}}").is_empty()
+
+    let req_rp = sdk_decode(c.rename_project(c.epoch, "c-rp", botlib.ProjectRenameSpec { project: LOG, title: "App2" }))
+    assert botlib.text(botlib.field(botlib.field(req_rp[0].value, "body"), "command"), "type") == "rename"
+    assert receive(mut c, "{\"type\":\"response\",\"id\":${num(req_rp[0].value, "id")},\"body\":{\"kind\":\"outcome\",\"result\":\"accepted\",\"events\":1}}").is_empty()
+
+    let req_tp = sdk_decode(c.trust_project(c.epoch, LOG, "c-tp", true))
+    assert botlib.text(botlib.field(botlib.field(req_tp[0].value, "body"), "command"), "type") == "trust"
+    assert receive(mut c, "{\"type\":\"response\",\"id\":${num(req_tp[0].value, "id")},\"body\":{\"kind\":\"outcome\",\"result\":\"accepted\",\"events\":1}}").is_empty()
+
+    let req_rm = sdk_decode(c.remove_project(c.epoch, LOG, "c-rm"))
+    assert botlib.text(botlib.field(botlib.field(req_rm[0].value, "body"), "command"), "type") == "remove"
+}

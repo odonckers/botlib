@@ -1,11 +1,71 @@
 namespace botlib.client
 
-/// One configured bot. A standing thread may not exist yet.
+/// One configured local or federated bot. A standing thread may not exist yet.
 @derive(std.Json) pub struct Bot {
     pub id: str,
     pub name: str,
     pub description: str,
     pub standing_thread: str,
+    pub host: str = "",
+    pub role: str = "",
+    pub online: bool = true,
+}
+
+/// An open harness approval/question in the shell decision queue.
+@derive(std.Json) pub struct ShellDecision {
+    pub request: str,
+    pub thread: str,
+    pub project: str,
+    pub turn: str,
+    pub task: str = "",
+    pub raised_at: u64 = 0,
+    pub summary: str = "",
+    pub details: str = "",
+}
+
+/// An open agent decision or attention item in the shell decision queue.
+@derive(std.Json) pub struct ShellAgentDecision {
+    pub decision: str,
+    pub thread: str,
+    pub project: str,
+    pub kind: str,
+    pub question: str,
+    pub options: Vec<str> = [],
+    pub task: str = "",
+    pub raised_at: u64 = 0,
+}
+
+/// Parsed snapshot of all shell-level inventory resources at one sequence.
+pub struct ShellSnapshot {
+    pub sequence: u64 = 0,
+    pub projects: Vec<Project> = [],
+    pub bots: Vec<Bot> = [],
+    pub threads: Vec<Thread> = [],
+    pub tasks: Vec<Task> = [],
+    pub decisions: Vec<ShellDecision> = [],
+    pub agent_decisions: Vec<ShellAgentDecision> = [],
+}
+
+/// One typed shell change from a `ShellEvent`.
+pub enum ShellChange {
+    ProjectUpserted(Project),
+    ProjectRemoved { project: str },
+    BotUpserted(Bot),
+    BotRemoved { bot: str },
+    ThreadUpserted(Thread),
+    TaskUpserted(Task),
+    TaskRemoved { task: str },
+    DecisionOpened(ShellDecision),
+    DecisionClosed { request: str },
+    AgentDecisionOpened(ShellAgentDecision),
+    AgentDecisionClosed { decision: str },
+}
+
+/// Parsed incremental shell event containing ordered changes at one sequence.
+pub struct ShellEvent {
+    pub sequence: u64 = 0,
+    pub previous: u64 = 0,
+    pub changes: Vec<ShellChange> = [],
 }
 
 /// A project available for session creation. Paths stay on the server.
@@ -38,9 +98,14 @@ pub struct Session {
     pub options: Map<str, str> = Map.new(),
 }
 
-/// Subscribe to operator inventory on one trusted route.
+/// Subscribe to operator inventory on one trusted route (`subscribe_management`).
 pub fn inventory(route: str) -> Client {
     Client { thread: "", route: route.clone(), catalog: true }
+}
+
+/// Subscribe to shell inventory via `subscribe` (`target: { kind: "shell" }`) with cursor resume.
+pub fn shell(route: str) -> Client {
+    Client { thread: "", route: route.clone(), catalog: true, shell_sub_mode: true }
 }
 
 priv fn current(c: Client, epoch: u64) -> bool {
@@ -93,18 +158,224 @@ priv fn put_project(mut c: Client, row: std.json.Value, initial: bool) -> bool {
     true
 }
 
-priv fn put_bot(mut c: Client, row: std.json.Value, initial: bool) -> bool {
+priv fn parse_bot_row(row: std.json.Value) -> Option<Bot> {
     let id = botlib.text(row, "id")
     let name = botlib.text(row, "name")
+    let host = botlib.text(row, "host")
     let standing = botlib.text(row, "standing_thread")
-    if !uuid(id) || name.is_empty() || (!botlib.field(row, "standing_thread").is_null() && !uuid(standing)) { return false }
-    for b in c.bots {
-        if initial && b.id == id { return false }
-        if b.id != id && (b.name == name || (!standing.is_empty() && b.standing_thread == standing)) { return false }
+    let id_ok = if host.is_empty() { uuid(id) } else { !id.is_empty() }
+    if !id_ok || name.is_empty() || (!botlib.field(row, "standing_thread").is_null() && !uuid(standing)) {
+        return .None
     }
-    if !initial { c.bots.retain { b => b.id != id } }
-    c.bots.push(Bot { id: id, name: name, description: botlib.text(row, "description"), standing_thread: standing })
+    let online = botlib.field(row, "online").as_bool() ?? true
+    .Some(Bot {
+        id: id,
+        name: name,
+        description: botlib.text(row, "description"),
+        standing_thread: standing,
+        host: host,
+        role: botlib.text(row, "role"),
+        online: online,
+    })
+}
+
+priv fn put_bot(mut c: Client, row: std.json.Value, initial: bool) -> bool {
+    let .Some(bot) = parse_bot_row(row) else { return false }
+    for b in c.bots {
+        if initial && b.id == bot.id { return false }
+        let same_host = b.host == bot.host
+        if b.id != bot.id && ((same_host && b.name == bot.name)
+            || (!bot.standing_thread.is_empty() && b.standing_thread == bot.standing_thread)) {
+            return false
+        }
+    }
+    if !initial { c.bots.retain { b => b.id != bot.id } }
+    c.bots.push(bot)
     true
+}
+
+priv fn parse_shell_decision(row: std.json.Value) -> Option<ShellDecision> {
+    let req = botlib.text(row, "request")
+    let thread = botlib.text(row, "thread")
+    let project = botlib.text(row, "project")
+    let turn = botlib.text(row, "turn")
+    if req.is_empty() || thread.is_empty() || turn.is_empty() { return .None }
+    let details = botlib.field(row, "details")
+    .Some(ShellDecision {
+        request: req,
+        thread: thread,
+        project: project,
+        turn: turn,
+        task: botlib.text(row, "task"),
+        raised_at: num(row, "raised_at"),
+        summary: botlib.text(details, "summary"),
+        details: if details.is_null() { "" } else { details.encode() },
+    })
+}
+
+priv fn parse_shell_agent_decision(row: std.json.Value) -> Option<ShellAgentDecision> {
+    let id = botlib.text(row, "decision")
+    let thread = botlib.text(row, "thread")
+    if id.is_empty() || thread.is_empty() { return .None }
+    let opts: Vec<str> = []
+    let raw_opts = botlib.field(row, "options")
+    if raw_opts.is_array() {
+        for i in 0..raw_opts.len() {
+            let item = raw_opts.at(i) ?? .Null
+            let s = item.as_str() ?? ""
+            if !s.is_empty() { opts.push(s) }
+        }
+    }
+    .Some(ShellAgentDecision {
+        decision: id,
+        thread: thread,
+        project: botlib.text(row, "project"),
+        kind: botlib.text(row, "kind"),
+        question: botlib.text(row, "question"),
+        options: opts,
+        task: botlib.text(row, "task"),
+        raised_at: num(row, "raised_at"),
+    })
+}
+
+priv fn put_shell_task(mut c: Client, row: std.json.Value, initial: bool) -> bool {
+    let .Some(task) = parse_task(row) else { return false }
+    if initial {
+        for t in c.tasks {
+            if t.id == task.id { return false }
+        }
+    } else {
+        c.tasks.retain { t => t.id != task.id }
+    }
+    c.tasks.push(task)
+    true
+}
+
+priv fn put_shell_decision(mut c: Client, row: std.json.Value) -> bool {
+    let .Some(d) = parse_shell_decision(row) else { return false }
+    c.shell_decisions.retain { existing => existing.request != d.request }
+    c.shell_decisions.push(d)
+    true
+}
+
+priv fn put_shell_agent_decision(mut c: Client, row: std.json.Value) -> bool {
+    let .Some(d) = parse_shell_agent_decision(row) else { return false }
+    c.agent_decisions.retain { existing => existing.decision != d.decision }
+    c.agent_decisions.push(d)
+    true
+}
+
+/// Pure parser for a `ShellSnapshot` from a shell `snapshot` frame body.
+pub fn parse_shell_snapshot(seq: u64, body: std.json.Value) -> Option<ShellSnapshot> {
+    if botlib.text(body, "kind") != "shell" { return .None }
+    let c = inventory("parse")
+    let projects = botlib.field(body, "projects")
+    let bots = botlib.field(body, "bots")
+    let threads = botlib.field(body, "threads")
+    let tasks = botlib.field(body, "tasks")
+    let decisions = botlib.field(body, "decisions")
+    let agent_decisions = botlib.field(body, "agent_decisions")
+    if (!projects.is_null() && !projects.is_array()) || (!bots.is_null() && !bots.is_array())
+        || !threads.is_array() || (!tasks.is_null() && !tasks.is_array())
+        || (!decisions.is_null() && !decisions.is_array())
+        || (!agent_decisions.is_null() && !agent_decisions.is_array()) {
+        return .None
+    }
+    for i in 0..projects.len() {
+        if !put_project(mut c, projects.at(i) ?? .Null, true) { return .None }
+    }
+    for i in 0..bots.len() {
+        if !put_bot(mut c, bots.at(i) ?? .Null, true) { return .None }
+    }
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..threads.len() {
+        let row = threads.at(i) ?? .Null
+        let id = botlib.text(row, "id")
+        if seen.contains(id) || !put_thread(mut c, row, true) { return .None }
+        seen.insert(id, true)
+    }
+    for i in 0..tasks.len() {
+        if !put_shell_task(mut c, tasks.at(i) ?? .Null, true) { return .None }
+    }
+    for i in 0..decisions.len() {
+        if !put_shell_decision(mut c, decisions.at(i) ?? .Null) { return .None }
+    }
+    for i in 0..agent_decisions.len() {
+        if !put_shell_agent_decision(mut c, agent_decisions.at(i) ?? .Null) { return .None }
+    }
+    .Some(ShellSnapshot {
+        sequence: seq,
+        projects: c.projects,
+        bots: c.bots,
+        threads: c.threads,
+        tasks: c.tasks,
+        decisions: c.shell_decisions,
+        agent_decisions: c.agent_decisions,
+    })
+}
+
+/// Pure parser for a `ShellEvent` from a shell `event` frame.
+pub fn parse_shell_event(f: botlib.Frame) -> Option<ShellEvent> {
+    if f.kind != "event" { return .None }
+    let body = botlib.field(f.value, "body")
+    if botlib.text(body, "kind") != "shell" { return .None }
+    let changes_raw = botlib.field(body, "changes")
+    if !changes_raw.is_array() { return .None }
+    let out: Vec<ShellChange> = []
+    for i in 0..changes_raw.len() {
+        let ch = changes_raw.at(i) ?? .Null
+        let kind = botlib.text(ch, "kind")
+        if kind == "project_upserted" {
+            let row = botlib.field(ch, "project")
+            let id = botlib.text(row, "id")
+            if !uuid(id) { return .None }
+            out.push(.ProjectUpserted(Project { id: id, title: botlib.text(row, "title") }))
+        } else if kind == "project_removed" {
+            let id = botlib.text(ch, "project")
+            if !uuid(id) { return .None }
+            out.push(.ProjectRemoved { project: id })
+        } else if kind == "bot_upserted" {
+            let .Some(b) = parse_bot_row(botlib.field(ch, "bot")) else { return .None }
+            out.push(.BotUpserted(b))
+        } else if kind == "bot_removed" {
+            let id = botlib.text(ch, "bot")
+            if id.is_empty() { return .None }
+            out.push(.BotRemoved { bot: id })
+        } else if kind == "thread_upserted" {
+            let row = botlib.field(ch, "thread")
+            let tmp = inventory("parse")
+            if !put_thread(mut tmp, row, true) || tmp.threads.is_empty() { return .None }
+            out.push(.ThreadUpserted(tmp.threads[0].clone()))
+        } else if kind == "task_upserted" {
+            let .Some(t) = parse_task(botlib.field(ch, "task")) else { return .None }
+            out.push(.TaskUpserted(t))
+        } else if kind == "task_removed" {
+            let id = botlib.text(ch, "task")
+            if id.is_empty() { return .None }
+            out.push(.TaskRemoved { task: id })
+        } else if kind == "decision_opened" {
+            let .Some(d) = parse_shell_decision(botlib.field(ch, "decision")) else { return .None }
+            out.push(.DecisionOpened(d))
+        } else if kind == "decision_closed" {
+            let id = botlib.text(ch, "request")
+            if id.is_empty() { return .None }
+            out.push(.DecisionClosed { request: id })
+        } else if kind == "agent_decision_opened" {
+            let .Some(d) = parse_shell_agent_decision(botlib.field(ch, "decision")) else { return .None }
+            out.push(.AgentDecisionOpened(d))
+        } else if kind == "agent_decision_closed" {
+            let id = botlib.text(ch, "decision")
+            if id.is_empty() { return .None }
+            out.push(.AgentDecisionClosed { decision: id })
+        } else {
+            return .None
+        }
+    }
+    .Some(ShellEvent {
+        sequence: num(f.value, "sequence"),
+        previous: num(f.value, "previous"),
+        changes: out,
+    })
 }
 
 priv fn put_thread(mut c: Client, row: std.json.Value, initial: bool) -> bool {
@@ -129,7 +400,119 @@ priv fn put_thread(mut c: Client, row: std.json.Value, initial: bool) -> bool {
     true
 }
 
-priv fn catalog_frame(mut c: Client, f: botlib.Frame) {
+priv fn apply_shell_snapshot(mut c: Client, body: std.json.Value) -> bool {
+    let bots = botlib.field(body, "bots")
+    let threads = botlib.field(body, "threads")
+    let projects = botlib.field(body, "projects")
+    let tasks = botlib.field(body, "tasks")
+    let decisions = botlib.field(body, "decisions")
+    let agent_decisions = botlib.field(body, "agent_decisions")
+    if (!projects.is_null() && !projects.is_array()) || (!bots.is_null() && !bots.is_array())
+        || !threads.is_array() || (!tasks.is_null() && !tasks.is_array())
+        || (!decisions.is_null() && !decisions.is_array())
+        || (!agent_decisions.is_null() && !agent_decisions.is_array()) {
+        return false
+    }
+    c.projects.clear()
+    c.bots.clear()
+    c.threads.clear()
+    c.tasks.clear()
+    c.shell_decisions.clear()
+    c.agent_decisions.clear()
+    for i in 0..projects.len() {
+        if !put_project(mut c, projects.at(i) ?? .Null, true) { return false }
+    }
+    for i in 0..bots.len() {
+        if !put_bot(mut c, bots.at(i) ?? .Null, true) { return false }
+    }
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..threads.len() {
+        let row = threads.at(i) ?? .Null
+        let id = botlib.text(row, "id")
+        if seen.contains(id) || !put_thread(mut c, row, true) { return false }
+        seen.insert(id, true)
+    }
+    for i in 0..tasks.len() {
+        if !put_shell_task(mut c, tasks.at(i) ?? .Null, true) { return false }
+    }
+    for i in 0..decisions.len() {
+        if !put_shell_decision(mut c, decisions.at(i) ?? .Null) { return false }
+    }
+    for i in 0..agent_decisions.len() {
+        if !put_shell_agent_decision(mut c, agent_decisions.at(i) ?? .Null) { return false }
+    }
+    true
+}
+
+priv fn apply_shell_changes(mut c: Client, changes: std.json.Value) -> bool {
+    for i in 0..changes.len() {
+        let change = changes.at(i) ?? .Null
+        let kind = botlib.text(change, "kind")
+        if kind.is_empty() { return false }
+        if kind == "bot_upserted" {
+            if !put_bot(mut c, botlib.field(change, "bot"), false) { return false }
+        } else if kind == "project_upserted" {
+            if !put_project(mut c, botlib.field(change, "project"), false) { return false }
+        } else if kind == "thread_upserted" {
+            if !put_thread(mut c, botlib.field(change, "thread"), false) { return false }
+        } else if kind == "project_removed" {
+            let id = botlib.text(change, "project")
+            if !uuid(id) { return false }
+            c.projects.retain { p => p.id != id }
+        } else if kind == "bot_removed" {
+            let id = botlib.text(change, "bot")
+            if id.is_empty() { return false }
+            c.bots.retain { b => b.id != id }
+        } else if kind == "task_upserted" {
+            if !put_shell_task(mut c, botlib.field(change, "task"), false) { return false }
+        } else if kind == "task_removed" {
+            let id = botlib.text(change, "task")
+            if id.is_empty() { return false }
+            c.tasks.retain { t => t.id != id }
+        } else if kind == "decision_opened" {
+            if !put_shell_decision(mut c, botlib.field(change, "decision")) { return false }
+        } else if kind == "decision_closed" {
+            let id = botlib.text(change, "request")
+            if id.is_empty() { return false }
+            c.shell_decisions.retain { d => d.request != id }
+        } else if kind == "agent_decision_opened" {
+            if !put_shell_agent_decision(mut c, botlib.field(change, "decision")) { return false }
+        } else if kind == "agent_decision_closed" {
+            let id = botlib.text(change, "decision")
+            if id.is_empty() { return false }
+            c.agent_decisions.retain { d => d.decision != id }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn catalog_frame(mut c: Client, f: botlib.Frame, mut out: std.bytes.Bytes) {
+    if f.kind == "resync" {
+        c.live = false
+        c.last_sequence = 0
+        c.sequence = 0
+        c.resume_pending = false
+        c.shell_checkpoint = .None
+        c.projects.clear()
+        c.bots.clear()
+        c.threads.clear()
+        c.tasks.clear()
+        c.shell_decisions.clear()
+        c.agent_decisions.clear()
+        c.call += 1
+        c.sub += 1
+        c.subscribe_call = c.call
+        let wire = if c.shell_sub_mode {
+            botlib.attach_after(c.call, c.sub, .Shell, .None)
+        } else {
+            botlib.management(c.call, c.sub)
+        }
+        out.push_bytes(wire.view_of())
+        c.epoch += 1
+        return
+    }
     let body = botlib.field(f.value, "body")
     let seq = num(f.value, "sequence")
     if botlib.text(body, "kind") != "shell" {
@@ -137,34 +520,11 @@ priv fn catalog_frame(mut c: Client, f: botlib.Frame) {
         return
     }
     if f.kind == "snapshot" && !c.live {
-        let bots = botlib.field(body, "bots")
-        let threads = botlib.field(body, "threads")
-        let projects = botlib.field(body, "projects")
-        if (!projects.is_null() && !projects.is_array()) || (!bots.is_null() && !bots.is_array()) || !threads.is_array() {
+        c.resume_pending = false
+        c.shell_checkpoint = .None
+        if !apply_shell_snapshot(mut c, body) {
             failure(mut c, "malformed")
             return
-        }
-        for i in 0..projects.len() {
-            if !put_project(mut c, projects.at(i) ?? .Null, true) {
-                failure(mut c, "malformed")
-                return
-            }
-        }
-        for i in 0..bots.len() {
-            if !put_bot(mut c, bots.at(i) ?? .Null, true) {
-                failure(mut c, "malformed")
-                return
-            }
-        }
-        let seen: Map<str, bool> = Map.new()
-        for i in 0..threads.len() {
-            let row = threads.at(i) ?? .Null
-            let id = botlib.text(row, "id")
-            if seen.contains(id) || !put_thread(mut c, row, true) {
-                failure(mut c, "malformed")
-                return
-            }
-            seen.insert(id, true)
         }
         c.live = true
     } else {
@@ -178,33 +538,12 @@ priv fn catalog_frame(mut c: Client, f: botlib.Frame) {
             failure(mut c, "management_gap")
             return
         }
-        for i in 0..changes.len() {
-            let change = changes.at(i) ?? .Null
-            let kind = botlib.text(change, "kind")
-            if kind.is_empty() || (kind == "bot_upserted" && !put_bot(mut c, botlib.field(change, "bot"), false))
-                || (kind == "project_upserted" && !put_project(mut c, botlib.field(change, "project"), false))
-                || (kind == "thread_upserted" && !put_thread(mut c, botlib.field(change, "thread"), false)) {
-                failure(mut c, "malformed")
-                return
-            }
-            if kind == "project_removed" {
-                let id = botlib.text(change, "project")
-                if !uuid(id) {
-                    failure(mut c, "malformed")
-                    return
-                }
-                c.projects.retain { p => p.id != id }
-            }
-            if kind == "bot_removed" {
-                let id = botlib.text(change, "bot")
-                if !uuid(id) {
-                    failure(mut c, "malformed")
-                    return
-                }
-                c.bots.retain { b => b.id != id }
-            }
+        if !apply_shell_changes(mut c, changes) {
+            failure(mut c, "malformed")
+            return
         }
     }
     c.sequence = seq
+    if seq > 0 { c.last_sequence = seq }
     c.epoch += 1
 }
