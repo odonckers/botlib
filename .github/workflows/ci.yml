@@ -1,243 +1,52 @@
 name: CI
 
 on:
-  pull_request:
   push:
     branches: [main]
+  pull_request:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  # The combined botd CLI, built once from the commit whose schema protocol/ holds,
-  # for every package's tests against a real server.
-  botd:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/checkout@v7
-        with:
-          repository: odonckers/botd
-          path: botd
-          fetch-depth: 0
-      - run: git -C botd checkout "$(cat protocol/SOURCE)"
-      - run: rustup toolchain install
-        working-directory: botd
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: botd
-      - run: cargo build --release --locked -p botd --bins
-        working-directory: botd
-      - uses: actions/upload-artifact@v7
-        with:
-          name: botd
-          path: botd/target/release/botd
-          retention-days: 3
-
-  typescript:
-    needs: botd
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: typescript
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: botd
-          path: ${{ runner.temp }}/botd
-      - run: chmod +x "$RUNNER_TEMP"/botd/*
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: typescript/package-lock.json
-      - run: npm ci
-      - run: npm run protocol -- --check
-      - run: npm run format:check
-      - run: npm run typecheck
-      - run: npm run build
-      - run: npm test
-        env:
-          BOTD_BIN: ${{ runner.temp }}/botd/botd
-      - name: Exercise directory visibility and settings on disposable servers
-        working-directory: .
-        env:
-          BOTD_BIN: ${{ runner.temp }}/botd/botd
-        run: |
-          python3 -IB testing/contacts/live.py "$BOTD_BIN" 124 typescript
-          python3 -IB testing/contacts/live.py "$BOTD_BIN" 132 typescript --settings
-
-  python:
-    needs: botd
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: python
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: botd
-          path: ${{ runner.temp }}/botd
-      - run: chmod +x "$RUNNER_TEMP"/botd/*
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.11"
-      - run: pip install uv==0.14.0
-      - run: uv sync --locked
-      - run: uv run python scripts/protocol.py --check
-      - run: uv run ruff check
-      - run: uv run ruff format --check
-      - run: uv build
-      - run: uv run pytest
-        env:
-          BOTD_BIN: ${{ runner.temp }}/botd/botd
-      - name: Exercise directory visibility and settings on disposable servers
-        working-directory: .
-        env:
-          BOTD_BIN: ${{ runner.temp }}/botd/botd
-        run: |
-          python3 -IB testing/contacts/live.py "$BOTD_BIN" 124 python
-          python3 -IB testing/contacts/live.py "$BOTD_BIN" 132 python --settings
-
-  go:
-    needs: botd
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: go
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with:
-          name: botd
-          path: ${{ runner.temp }}/botd
-      - run: chmod +x "$RUNNER_TEMP"/botd/*
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go/go.mod
-          cache-dependency-path: go/go.sum
-      - run: go mod verify
-      - run: go run ./internal/protocolgen -schema ../protocol -out protocol/types.go -check
-      - run: test -z "$(gofmt -l .)"
-      - run: go vet ./...
-      - run: go build ./...
-      - run: go test -race ./...
-        env:
-          BOTD_BIN: ${{ runner.temp }}/botd/botd
-      - name: Exercise directory visibility and settings on disposable servers
-        working-directory: .
-        env:
-          BOTD_BIN: ${{ runner.temp }}/botd/botd
-        run: |
-          python3 -IB testing/contacts/live.py "$BOTD_BIN" 124 go
-          python3 -IB testing/contacts/live.py "$BOTD_BIN" 132 go --settings
-
-  # Bitloop's bindings: the Rust crate, and that its Swift bindings generate.
-  bitloop:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: bitloop
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitloop
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets --features bindgen -- -D warnings
-      - run: cargo test --locked
-      - run: scripts/swift-bindings.sh
-
-  # The Swift package: the XCFramework, then a chat against a local server.
-  bitloop-swift:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install
-        working-directory: bitloop
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitloop
-      - run: bitloop/scripts/build-xcframework.sh
-      - run: swift test
-
-  # The Swift client: its types are current, its unit tests, and pairing
-  # with, connecting to and driving a real botd over TCP and TLS, which
-  # needs Network.framework.
-  swift-client:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/checkout@v7
-        with:
-          repository: odonckers/botd
-          path: botd
-          fetch-depth: 0
-      - run: git -C botd checkout "$(cat protocol/SOURCE)"
-      - run: python3 swift/scripts/protocol.py --check
-      - run: rustup toolchain install
-        working-directory: botd
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: botd
-      - run: cargo build --release --locked -p botd --bins
-        working-directory: botd
-      - run: brew install postgresql@16
-      - run: swift build --build-tests
-      - run: swift test
-        env:
-          BOTD_BIN: ${{ github.workspace }}/botd/target/release/botd
-      - name: Exercise directory visibility and settings on disposable servers
-        working-directory: .
-        env:
-          BOTD_BIN: ${{ github.workspace }}/botd/target/release/botd
-        run: |
-          python3 -IB testing/contacts/live.py "$BOTD_BIN" 124 swift
-          python3 -IB testing/contacts/live.py "$BOTD_BIN" 132 swift --settings
-
   blood:
-    needs: botd
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            archive: blood-0.0.22-linux-x86_64.tar.gz
+            sha256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+          - os: macos-latest
+            archive: blood-0.0.22-macos-arm64.tar.gz
+            sha256: c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
-      - name: Verify Blood 0.0.22
+      - name: Install pinned Blood 0.0.22 compiler
         working-directory: ${{ runner.temp }}
         run: |
-          archive=blood-0.0.22-linux-x86_64.tar.gz
-          curl --fail --silent --show-error --location --retry 3 \
-            "https://github.com/anomalyco/blood/releases/download/v0.0.22/$archive" -o "$archive"
-          echo "f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b  $archive" | sha256sum --check
-          mkdir blood-toolchain
-          tar -xzf "$archive" -C blood-toolchain
-          ./blood-toolchain/blood --version | grep -F 'blood 0.0.22 '
-          echo "$RUNNER_TEMP/blood-toolchain" >> "$GITHUB_PATH"
+          archive="${{ matrix.archive }}"
+          curl --fail --location --retry 3 -o "$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v0.0.22/$archive"
+          if command -v shasum >/dev/null 2>&1; then
+            echo "${{ matrix.sha256 }}  $archive" | shasum -a 256 -c
+          else
+            echo "${{ matrix.sha256 }}  $archive" | sha256sum -c -
+          fi
+          mkdir -p blood-sdk
+          tar -xzf "$archive" -C blood-sdk
+          ./blood-sdk/blood --version | grep -F 'blood 0.0.22 '
+          echo "$RUNNER_TEMP/blood-sdk" >> "$GITHUB_PATH"
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-      - run: python3 testing/blood/schema.py --check
-      - run: blood check
-      - run: blood test --engine vm
-      - run: blood test --engine native
-      - run: blood lint
-      - run: blood build probe.main --dev -o ./wire-probe
-      - run: python3 testing/blood/local.py ./wire-probe
-      - run: PYTHONPATH=python/src python3 testing/blood/direct.py ./wire-probe
-      - run: PYTHONPATH=python/src python3 testing/blood/replay.py ./wire-probe
-      - uses: actions/download-artifact@v8
-        with:
-          name: botd
-          path: ${{ runner.temp }}/botd
-      - name: Compare the native consumer with Python on a disposable Rust daemon
-        working-directory: python
-        env:
-          BOTD_BIN: ${{ runner.temp }}/botd/botd
-        run: |
-          chmod +x "$BOTD_BIN"
-          pip install uv==0.14.0
-          uv sync --locked
-          PYTHONPATH=. uv run --locked python ../testing/blood/direct_live.py ../wire-probe
-          PYTHONPATH=. uv run --locked python ../testing/blood/live.py ../wire-probe
+      - name: Verify lockfile is unchanged
+        run: blood pkg fetch && git diff --exit-code -- package.lock
+      - name: Verify Blood SDK, offline probes, and botroute
+        run: bash testing/verify.sh

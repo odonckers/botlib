@@ -1,4 +1,8 @@
-"""Drive Blood directly against an isolated botd and compare with Python."""
+"""LEGACY (pending Phase 1): Drive Blood directly against an isolated botd and compare with Python.
+
+This script still imports the removed Python SDK (`botd` and `tests.test_botd`) and is
+retained as reference until Phase 1 replaces it with a pure-Blood live harness.
+"""
 
 import asyncio
 import shutil

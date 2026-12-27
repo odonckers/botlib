@@ -6,7 +6,7 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 
-import botd
+import wire_ref
 
 CORPUS = Path(__file__).with_name("wire-v1.jsonl")
 
@@ -29,12 +29,12 @@ def step(probe, op, **fields):
 
 
 def feed(probe, *frames):
-    data = b"".join(botd.encode_frame(f) for f in frames)
+    data = b"".join(wire_ref.encode_frame(f) for f in frames)
     return step(probe, "feed", data=data.hex())
 
 
 def decoded(state):
-    return botd.FrameReader().push(bytes.fromhex(state["wire"]))
+    return wire_ref.FrameReader().push(bytes.fromhex(state["wire"]))
 
 
 def committed(state):
@@ -44,8 +44,8 @@ def committed(state):
 def malformed(probe):
     for data in (b"\x01\0\0\x01", b"\0\0\0\x01\xff", b"\0\0\0\x01{"):
         try:
-            botd.FrameReader().push(data)
-        except (botd.BotdError, ValueError):
+            wire_ref.FrameReader().push(data)
+        except wire_ref.WireError:
             pass
         else:
             raise AssertionError("reference accepted invalid frame")
@@ -62,32 +62,29 @@ def replay(executable):
         json.loads(line) for line in CORPUS.read_text().splitlines()
     ]
     stream = initial["body"]["stream"]
-    reference = botd.thread_from_snapshot(stream)
+    expected = snapshot["body"]["stream"]
     with process([executable, stream["id"]]) as first, process([executable, stream["id"]]) as second:
         for probe in (first, second):
             assert decoded(step(probe, "open"))[0]["protocol"] == 1
             attach, credit = decoded(feed(probe, hello))
             assert attach["body"]["target"]["thread"] == stream["id"] and credit["type"] == "credit"
             assert feed(probe, initial)["live"]
-        raw = botd.encode_frame(delta1)
+        raw = wire_ref.encode_frame(delta1)
         split = raw.index("é".encode()) + 1
-        decoder = botd.FrameReader()
+        decoder = wire_ref.FrameReader()
         for part in (raw[:2], raw[2:split]):
             assert not decoder.push(part)
             assert not step(first, "feed", data=part.hex())["streaming"]
-        tail = raw[split:] + botd.encode_frame(delta2)
-        for d in decoder.push(tail):
-            reference = botd.apply_delta(reference, d["delta"])
+        tail = raw[split:] + wire_ref.encode_frame(delta2)
+        streaming_text = "".join(d["delta"]["text"] for d in decoder.push(tail))
         state = step(first, "feed", data=tail.hex())
-        assert state["streaming"][0]["text"] == reference.streaming[0].text == "héllo"
+        assert state["streaming"][0]["text"] == streaming_text == "héllo"
         for f in (record, opened):
-            reference = botd.apply_thread_record(reference, f["body"])
-            assert reference is not None
             state = feed(first, f)
             assert state == feed(first, f)
-        assert not state["streaming"] and state["version"] == reference.stream["version"]
-        assert state["pending"][0]["id"] == reference.thread["requests"][0]["id"]
-        assert state["items"][-1]["text"] == reference.thread["items"][-1]["content"]["harness"]["text"]
+        assert not state["streaming"] and state["version"] == expected["version"]
+        assert state["pending"][0]["id"] == expected["thread"]["requests"][0]["id"]
+        assert state["items"][-1]["text"] == expected["thread"]["items"][-1]["content"]["harness"]["text"]
 
         # The other process missed the item. Require resubscription, then ignore the obsolete stream.
         gap = feed(second, opened)
@@ -104,7 +101,7 @@ def replay(executable):
             feed(probe, hello)
             current = feed(probe, snapshot)
             assert committed(current) == committed(state)
-            choice = {"command": botd.command_id(), "id": state["pending"][0]["id"], "option": "allow_once"}
+            choice = {"command": wire_ref.command_id(), "id": state["pending"][0]["id"], "option": "allow_once"}
             assert not step(probe, "answer", epoch=old, **choice)["wire"]
             (action,) = decoded(step(probe, "answer", epoch=current["epoch"], **choice))
             assert action["body"]["command"]["type"] == "answer_request"

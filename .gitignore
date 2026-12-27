@@ -1,9 +1,5 @@
-# The Swift package at the root: BotdClient and Bitloop.
-/.build
-/.swiftpm
-/Package.resolved
-
 # Blood compiler store
 .blood/
 /wire-probe
+/botlib-route
 /testing/blood/__pycache__/

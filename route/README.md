@@ -36,7 +36,7 @@ The opener replaces itself with SSH. Your app owns the pipes, deadlines and clea
 routes = [{ kind = "bridge", command = ["ssh", "synthetic.example.invalid", "botd", "bridge"] }]
 ```
 
-Spawn the built executable by absolute path with separate arguments `["--host", "nas"]`. Connect its stdin and stdout to the Wire client and keep stderr separate. Pass the same alias to the [shared client’s resolver](../blood/README.md#resolve-a-standing-thread). Wait for the authenticated management snapshot and matching standing thread before enabling input. Discard the link on EOF, failure or a change of route. Never retry on the local socket.
+Spawn the built executable by absolute path with separate arguments `["--host", "nas"]`. Connect its stdin and stdout to the Wire client and keep stderr separate. Pass the same alias to the [shared client’s resolver](../README.md#resolve-a-standing-thread). Wait for the authenticated management snapshot and matching standing thread before enabling input. Discard the link on EOF, failure or a change of route. Never retry on the local socket.
 
 - Exactly one route is required. The only accepted commands are the four-element arrays for `ssh DEST botd bridge` and the explicitly configured older `ssh DEST bot bridge`. There is no executable search, alias interpolation or local shell evaluation. The remote command words are fixed.
 - Host aliases and destination components allow ASCII letters, digits, dots, underscores and hyphens. Each component has 1–253 bytes and cannot start with a dot or hyphen. The destination may include one separate user prefix ending in `@`. Configure ports or IPv6 using a trusted SSH alias.
