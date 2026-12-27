@@ -18,7 +18,7 @@ Dep {
 
 Run `blood pkg lock` and commit the consumer lockfile. Namespaces are fully qualified.
 
-The public SDK frames Wire v1 on a byte stream. `botlib.Reader.new().read(chunk)` decodes envelopes. Call `frame.server_kind()` for the generated server tag and required envelope checks. Keep a reader per connection, check `failed` after reads and `complete()` at EOF. `botlib.hello()`, `attach`, `credit`, `detach`, `heartbeat`, `send_message`, `cancel` and `answer` produce big-endian length-prefixed UTF-8 JSON. This subset does not implement pairing or authenticate hosts.
+The public SDK frames Wire v1 on a byte stream. `botlib.Reader.new().read(chunk)` decodes envelopes. Call `frame.server_kind()` for the generated server tag and required envelope checks. Keep a reader per connection, check `failed` after reads and `complete()` at EOF. `botlib.hello()`, `attach`, `credit`, `detach`, `heartbeat`, `send_message`, `cancel`, `answer`, `answer_text`, `read_task`, `submit_task`, `cancel_task`, `order_task`, `capture`, `describe_server`, `inspect_turn`, `read_bot_settings`, `save_bot_settings`, `project_command`, `agent_command`, `set_archived`, `rename_thread`, and `set_permission_mode` produce big-endian length-prefixed UTF-8 JSON. Multi-string request inputs use `botlib.TextAnswer`, `botlib.TaskSpec`, `botlib.OrderSpec`, and `botlib.CaptureSpec`. This subset does not implement pairing or authenticate hosts.
 
 ## Local socket on Linux and macOS
 
@@ -88,7 +88,10 @@ Render `c.items`, `c.streaming`, `c.turns`, `c.contact` and `c.pending` as untru
 
 - `c.send(epoch, command, turn, item, text)` queues a message.
 - `c.answer(epoch, command, id, option)` takes a pending ID and offered option ID. An empty option list is read-only.
+- `c.answer_text(epoch, command, id, text)` answers an open agent decision (`agent == true`) with free text.
 - `c.cancel(epoch, command, turn)` requests cancellation or interruption based on the observed phase.
+- `c.read_task(epoch, task)` and `c.inspect_turn(epoch)` are correlated reads populating `c.task_read` (`TaskRead`) and `c.turn_obs` (`TurnObservation`), cleared on resubscribe or disconnect.
+- `c.submit_task(epoch, command, spec)`, `c.cancel_task(epoch, command, bot, task)`, and `c.capture(epoch, command, spec)` issue task and capture commands on live operator clients with the same epoch, single-inflight, and unknown-outcome guards.
 
 Empty action output means no write. Only botd commits decisions, grants authority, persists history and schedules work. Wait for the daemon's events. Check `c.error`, `c.result` and `c.unknown` (last uncertain command ID). A lost reply or `unavailable` preserves the command ID and blocks all further writes, including replacement IDs. After reconnecting, independently verify the outcome on the original daemon. Only then call `c.reconciled(epoch, command)` with that ID and the current epoch. It checks the server, log, role and epoch and unlocks local actions. It cannot verify the outcome itself. If uncertain, leave it blocked. No automatic command replay.
 

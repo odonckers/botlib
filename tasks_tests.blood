@@ -1,0 +1,236 @@
+namespace botlib.client
+
+priv fn task_receive(mut c: Client, json: str) -> std.bytes.Bytes {
+    let raw = botlib.frame(json)
+    c.feed(raw.view_of())
+}
+
+priv fn task_connect(mut c: Client) {
+    assert !c.start().is_empty()
+    let attach = task_receive(mut c, r#"{"type":"hello","protocol":1,"server":"fake","role":"operator","log_id":"log","heartbeat_ms":1000}"#)
+    assert !attach.is_empty()
+}
+
+priv fn task_snapshot(mut c: Client) {
+    let raw = r#"{"type":"snapshot","subscription":1,"sequence":1,"body":{"kind":"thread","stream":{"id":"t","version":1,"thread":{"id":"t","title":"s","turns":[{"id":"u","state":{"phase":"running"}}],"items":[],"requests":[{"id":"r","turn":"u","details":{"kind":"approval","summary":"run","options":[{"id":"allow_once","label":"Allow once"}]}}],"decisions":[{"id":"d","state":"open","question":"why","options":["yes","no"]}]}}}}"#
+    assert task_receive(mut c, raw).is_empty()
+    assert c.live
+}
+
+priv fn decode_req(data: std.bytes.Bytes) -> std.json.Value {
+    let reader = botlib.Reader.new()
+    let frames = reader.read(data.view_of())
+    assert frames.len() == 1
+    assert reader.complete()
+    botlib.field(frames[0].value, "body")
+}
+
+test "task and management request builders match Wire v1 schemas" {
+    let b1 = decode_req(botlib.answer_text(1, "t", "c", botlib.TextAnswer { id: "d", text: "go ahead" }))
+    assert botlib.text(b1, "method") == "thread_command"
+    assert botlib.text(b1, "command_id") == "c"
+    assert botlib.text(botlib.field(b1, "command"), "type") == "answer_decision"
+    assert botlib.text(botlib.field(b1, "command"), "decision") == "d"
+    assert botlib.text(botlib.field(botlib.field(b1, "command"), "answer"), "kind") == "text"
+    assert botlib.text(botlib.field(botlib.field(b1, "command"), "answer"), "text") == "go ahead"
+
+    let b2 = decode_req(botlib.read_task(2, "task-1"))
+    assert botlib.text(b2, "method") == "read_task"
+    assert botlib.text(b2, "task") == "task-1"
+
+    let b3 = decode_req(botlib.submit_task(3, "c3", botlib.TaskSpec { prompt: "do it" }))
+    assert botlib.text(b3, "method") == "submit_task"
+    assert botlib.text(b3, "command_id") == "c3"
+    assert botlib.text(b3, "prompt") == "do it"
+    assert b3.get_view("bot") is .None
+    assert b3.get_view("project") is .None
+    assert b3.get_view("title") is .None
+
+    let b4 = decode_req(botlib.submit_task(4, "c4", botlib.TaskSpec {
+        prompt: "ship", bot: "chief", project: "/repo/app", title: "Ship it",
+    }))
+    assert botlib.text(b4, "bot") == "chief"
+    assert botlib.text(b4, "title") == "Ship it"
+    assert botlib.text(botlib.field(b4, "project"), "kind") == "path"
+    assert botlib.text(botlib.field(b4, "project"), "path") == "/repo/app"
+
+    let b5 = decode_req(botlib.cancel_task(5, "bot-1", "c5", "task-1"))
+    assert botlib.text(b5, "method") == "bot_command"
+    assert botlib.text(b5, "bot") == "bot-1"
+    assert botlib.text(b5, "command_id") == "c5"
+    assert botlib.text(botlib.field(b5, "command"), "command") == "cancel_task"
+    assert botlib.text(botlib.field(b5, "command"), "task") == "task-1"
+
+    let b6 = decode_req(botlib.order_task(6, "bot-1", "c6", botlib.OrderSpec {
+        task: "t2", after: "t1", kind: "finish_after", remove: true,
+    }))
+    assert botlib.text(b6, "method") == "bot_command"
+    let ocmd = botlib.field(b6, "command")
+    assert botlib.text(ocmd, "command") == "order_task"
+    assert botlib.text(ocmd, "task") == "t2"
+    assert botlib.text(ocmd, "after") == "t1"
+    assert botlib.text(ocmd, "kind") == "finish_after"
+    assert (botlib.field(ocmd, "remove").as_bool() ?? false) == true
+
+    let b7 = decode_req(botlib.capture(7, "c7", botlib.CaptureSpec { text: "note" }))
+    assert botlib.text(b7, "method") == "capture"
+    assert botlib.text(b7, "command_id") == "c7"
+    assert botlib.text(b7, "text") == "note"
+    assert b7.get_view("bot") is .None
+    assert b7.get_view("project") is .None
+
+    let b8 = decode_req(botlib.capture(8, "c8", botlib.CaptureSpec { text: "note", bot: "chief", project: "web" }))
+    assert botlib.text(b8, "bot") == "chief"
+    assert botlib.text(botlib.field(b8, "project"), "kind") == "name"
+    assert botlib.text(botlib.field(b8, "project"), "name") == "web"
+
+    let b9 = decode_req(botlib.describe_server(9, ""))
+    assert botlib.text(b9, "method") == "describe_server"
+    assert b9.get_view("project") is .None
+
+    let b10 = decode_req(botlib.describe_server(10, "web"))
+    assert botlib.text(botlib.field(b10, "project"), "kind") == "name"
+    assert botlib.text(botlib.field(b10, "project"), "name") == "web"
+
+    let b11 = decode_req(botlib.inspect_turn(11, "t"))
+    assert botlib.text(b11, "method") == "inspect_turn"
+    assert botlib.text(b11, "thread") == "t"
+
+    let b12 = decode_req(botlib.read_bot_settings(12, "bot-1"))
+    assert botlib.text(b12, "method") == "read_bot_settings"
+    assert botlib.text(b12, "bot") == "bot-1"
+
+    assert botlib.save_bot_settings(13, "bot-1", "rev1", "").is_empty()
+    let b13 = decode_req(botlib.save_bot_settings(13, "bot-1", "rev1", r#"[{"op":"clear_description"}]"#))
+    assert botlib.text(b13, "method") == "save_bot_settings"
+    assert botlib.text(b13, "expected_revision") == "rev1"
+    assert botlib.field(b13, "edits").len() == 1
+
+    assert botlib.project_command(14, "p1", "c14", "").is_empty()
+    let b14 = decode_req(botlib.project_command(14, "p1", "c14", r#"{"type":"rename","title":"New"}"#))
+    assert botlib.text(b14, "method") == "project_command"
+    assert botlib.text(b14, "project") == "p1"
+    assert botlib.text(b14, "command_id") == "c14"
+    assert botlib.text(botlib.field(b14, "command"), "type") == "rename"
+
+    let b15 = decode_req(botlib.agent_command(15, "list_sessions", ""))
+    assert botlib.text(b15, "method") == "agent_command"
+    assert botlib.text(b15, "tool") == "list_sessions"
+    assert b15.get_view("arguments") is .None
+
+    let b16 = decode_req(botlib.agent_command(16, "read_session", r#"{"id":"s1"}"#))
+    assert botlib.text(botlib.field(b16, "arguments"), "id") == "s1"
+
+    let b17 = decode_req(botlib.set_archived(17, "t", "c17", true))
+    assert botlib.text(botlib.field(b17, "command"), "type") == "set_archived"
+    assert (botlib.field(botlib.field(b17, "command"), "archived").as_bool() ?? false) == true
+
+    let b18 = decode_req(botlib.rename_thread(18, "t", "c18", "Renamed"))
+    assert botlib.text(botlib.field(b18, "command"), "type") == "rename"
+    assert botlib.text(botlib.field(b18, "command"), "title") == "Renamed"
+
+    let b19 = decode_req(botlib.set_permission_mode(19, "t", "c19", "auto"))
+    assert botlib.text(botlib.field(b19, "command"), "type") == "set_permission_mode"
+    assert botlib.text(botlib.field(b19, "command"), "mode") == "auto"
+}
+
+test "answer_text only accepts open agent decisions with valid epoch" {
+    let c = open("t")
+    task_connect(mut c)
+    task_snapshot(mut c)
+    let epoch = c.epoch
+    assert c.answer_text(epoch, "bad", "r", "no").is_empty()
+    assert c.answer_text(epoch + 1, "stale", "d", "yes").is_empty()
+    assert c.answer_text(epoch, "empty", "d", "").is_empty()
+    let frame = c.answer_text(epoch, "cmd-1", "d", "custom answer")
+    assert !frame.is_empty()
+    let body = decode_req(frame)
+    assert botlib.text(botlib.field(body, "command"), "type") == "answer_decision"
+    assert botlib.text(botlib.field(botlib.field(body, "command"), "answer"), "kind") == "text"
+    assert botlib.text(botlib.field(botlib.field(body, "command"), "answer"), "text") == "custom answer"
+    assert c.answer_text(c.epoch, "cmd-2", "d", "again").is_empty()
+    assert task_receive(mut c, r#"{"type":"response","id":2,"body":{"kind":"outcome","result":"accepted","events":1}}"#).is_empty()
+    assert c.result == "accepted"
+    assert c.answer_text(c.epoch, "cmd-3", "d", "dup").is_empty()
+}
+
+test "read_task correlates ready, error, and disconnect reset" {
+    let c = open("t")
+    task_connect(mut c)
+    task_snapshot(mut c)
+    assert c.task_read.state == "idle"
+    let req = c.read_task(c.epoch, "task-1")
+    assert !req.is_empty()
+    assert c.task_read.state == "pending"
+    assert c.read_task(c.epoch, "task-2").is_empty()
+    let reply = r#"{"type":"response","id":2,"body":{"kind":"task","task":{"summary":{"id":"task-1","bot":"bot-1","title":"Build","phase":"working","doing":"compiling","project":"proj-1","parent":"parent-1","open_decisions":0,"needs_user":false,"threads":[],"created_at":1,"updated_at":2},"brief":"Build the SDK","journal":[],"subtasks":[]}}}"#
+    assert task_receive(mut c, reply).is_empty()
+    assert c.task_read.state == "ready"
+    assert c.task_read.title == "Build"
+    assert c.task_read.brief == "Build the SDK"
+    assert c.task_read.phase == "working"
+    assert c.task_read.doing == "compiling"
+    assert c.task_read.bot == "bot-1"
+    assert c.task_read.project == "proj-1"
+    assert c.task_read.parent == "parent-1"
+
+    assert !c.read_task(c.epoch, "missing").is_empty()
+    assert task_receive(mut c, r#"{"type":"error","id":3,"code":"no_such_task","message":"missing"}"#).is_empty()
+    assert c.task_read.state == "error"
+    assert c.task_read.error == "no_such_task"
+
+    c.lost()
+    assert c.task_read.state == "idle"
+    assert c.task_read.task.is_empty()
+}
+
+test "inspect_turn correlates observed, unavailable, error, and disconnect reset" {
+    let c = open("t")
+    task_connect(mut c)
+    task_snapshot(mut c)
+    assert c.turn_obs.state == "idle"
+    assert !c.inspect_turn(c.epoch).is_empty()
+    assert c.turn_obs.state == "pending"
+    assert c.inspect_turn(c.epoch).is_empty()
+    let ok = r#"{"type":"response","id":2,"body":{"kind":"turn_observation","thread":"t","result":{"status":"unavailable"}}}"#
+    assert task_receive(mut c, ok).is_empty()
+    assert c.turn_obs.state == "ready"
+    assert c.turn_obs.status == "unavailable"
+    assert c.turn_obs.thread == "t"
+
+    assert !c.inspect_turn(c.epoch).is_empty()
+    assert task_receive(mut c, r#"{"type":"error","id":3,"code":"forbidden","message":"no"}"#).is_empty()
+    assert c.turn_obs.state == "error"
+    assert c.turn_obs.error == "forbidden"
+
+    c.lost()
+    assert c.turn_obs.state == "idle"
+    assert c.turn_obs.status.is_empty()
+}
+
+test "submit_task, cancel_task, and capture enforce guards and parse replies" {
+    let c = open("t")
+    task_connect(mut c)
+    task_snapshot(mut c)
+
+    assert c.submit_task(c.epoch + 1, "c1", botlib.TaskSpec { prompt: "work" }).is_empty()
+    assert c.submit_task(c.epoch, "c1", botlib.TaskSpec { prompt: "" }).is_empty()
+    assert !c.submit_task(c.epoch, "c1", botlib.TaskSpec { prompt: "work" }).is_empty()
+    assert c.cancel_task(c.epoch, "c2", "bot-1", "task-1").is_empty()
+    assert task_receive(mut c, r#"{"type":"response","id":2,"body":{"kind":"task_submitted","task":"task-1","bot":"bot-1"}}"#).is_empty()
+    assert c.result == "task_submitted"
+    assert c.inflight.is_empty()
+
+    assert !c.capture(c.epoch, "c2", botlib.CaptureSpec { text: "idea" }).is_empty()
+    assert task_receive(mut c, r#"{"type":"response","id":3,"body":{"kind":"capture_stored","capture":"cap-1","bot":"bot-1"}}"#).is_empty()
+    assert c.result == "capture_stored"
+
+    assert !c.cancel_task(c.epoch, "c3", "bot-1", "task-1").is_empty()
+    assert task_receive(mut c, r#"{"type":"response","id":4,"body":{"kind":"outcome","result":"accepted","events":1}}"#).is_empty()
+    assert c.result == "accepted"
+
+    assert !c.submit_task(c.epoch, "c4", botlib.TaskSpec { prompt: "later" }).is_empty()
+    c.lost()
+    assert c.unknown == "c4"
+    assert c.submit_task(c.epoch, "c5", botlib.TaskSpec { prompt: "blocked" }).is_empty()
+}

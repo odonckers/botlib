@@ -8,6 +8,10 @@ priv fn subscribe(mut c: Client, mut out: std.bytes.Bytes, detach: bool) {
     }
     c.output = Output {}
     c.output_call = 0
+    c.task_read = TaskRead {}
+    c.task_read_call = 0
+    c.turn_obs = TurnObservation {}
+    c.turn_obs_call = 0
     c.live = false
     c.pending.clear()
     c.resolved.clear()
@@ -45,13 +49,34 @@ priv fn reply(mut c: Client, mut out: std.bytes.Bytes, v: std.json.Value, failed
         output_reply(mut c, body, if failed { code.clone() } else { "" })
         return
     }
+    if id != 0 && id == c.task_read_call {
+        task_read_reply(mut c, body, if failed { code.clone() } else { "" })
+        return
+    }
+    if id != 0 && id == c.turn_obs_call {
+        turn_obs_reply(mut c, body, if failed { code.clone() } else { "" })
+        return
+    }
     if id == c.action_call && !c.inflight.is_empty() {
+        let kind = botlib.text(body, "kind")
         let result = botlib.text(body, "result")
         if failed {
             c.error = code.clone()
             c.result = "error"
             c.answered = ""
-        } else if botlib.text(body, "kind") == "outcome" && (result == "accepted" || result == "rejected") {
+        } else if c.action_kind == "submit_task" {
+            if kind != "task_submitted" || botlib.text(body, "task").is_empty() || botlib.text(body, "bot").is_empty() {
+                failure(mut c, "malformed")
+                return
+            }
+            c.result = "task_submitted"
+        } else if c.action_kind == "capture" {
+            if kind != "capture_stored" || botlib.text(body, "capture").is_empty() || botlib.text(body, "bot").is_empty() {
+                failure(mut c, "malformed")
+                return
+            }
+            c.result = "capture_stored"
+        } else if kind == "outcome" && (result == "accepted" || result == "rejected") {
             if result == "accepted" && botlib.field(body, "events").as_u64() is .None {
                 failure(mut c, "malformed")
                 return
@@ -70,6 +95,7 @@ priv fn reply(mut c: Client, mut out: std.bytes.Bytes, v: std.json.Value, failed
             return
         }
         c.inflight = ""
+        c.action_kind = ""
         c.epoch += 1
         if !c.catalog && (c.error == "request_not_open" || c.error == "decision_not_open") {
             subscribe(mut c, mut out, true)
