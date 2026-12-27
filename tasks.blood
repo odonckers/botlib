@@ -1,0 +1,131 @@
+namespace botlib.client
+
+/// A correlated read_task response.
+pub struct TaskRead {
+    pub task: str = "",
+    pub state: str = "idle",
+    pub title: str = "",
+    pub brief: str = "",
+    pub phase: str = "",
+    pub doing: str = "",
+    pub bot: str = "",
+    pub project: str = "",
+    pub parent: str = "",
+    pub raw: std.json.Value = .Null,
+    pub error: str = "",
+}
+
+/// A correlated inspect_turn response.
+pub struct TurnObservation {
+    pub thread: str = "",
+    pub state: str = "idle",
+    pub status: str = "",
+    pub raw: std.json.Value = .Null,
+    pub error: str = "",
+}
+
+priv fn operator_ready(c: Client, epoch: u64, command: str) -> bool {
+    c.live && c.host.role == "operator" && c.epoch == epoch
+        && c.inflight.is_empty() && !command.is_empty() && c.unknown.is_empty()
+}
+
+/// Read one task in full without changing command or answer state.
+pub fn Client.read_task(mut c: Client, epoch: u64, task: str) -> std.bytes.Bytes {
+    if !c.live || c.epoch != epoch || c.host.role != "operator"
+        || task.is_empty() || c.task_read.state == "pending" {
+        return std.bytes.Bytes.new()
+    }
+    let data = botlib.read_task(c.call + 1, task)
+    if !data.is_empty() {
+        c.call += 1
+        c.task_read_call = c.call
+        c.task_read = TaskRead { task: task.clone(), state: "pending" }
+    }
+    data
+}
+
+priv fn task_read_reply(mut c: Client, body: std.json.Value, code: str) {
+    c.task_read_call = 0
+    if !code.is_empty() {
+        c.task_read.state = "error"
+        c.task_read.error = code.clone()
+        return
+    }
+    let detail = botlib.field(body, "task")
+    if botlib.text(body, "kind") != "task" || !detail.is_object() {
+        failure(mut c, "malformed")
+        return
+    }
+    let summary = botlib.field(detail, "summary")
+    c.task_read.title = botlib.text(summary, "title")
+    c.task_read.brief = botlib.text(detail, "brief")
+    c.task_read.phase = botlib.text(summary, "phase")
+    c.task_read.doing = botlib.text(summary, "doing")
+    c.task_read.bot = botlib.text(summary, "bot")
+    c.task_read.project = botlib.text(summary, "project")
+    c.task_read.parent = botlib.text(summary, "parent")
+    c.task_read.raw = detail
+    c.task_read.state = "ready"
+}
+
+/// Inspect live turn observations for the current thread without changing command state.
+pub fn Client.inspect_turn(mut c: Client, epoch: u64) -> std.bytes.Bytes {
+    if !c.live || !c.exists || c.epoch != epoch || c.host.role != "operator"
+        || c.thread.is_empty() || c.turn_obs.state == "pending" {
+        return std.bytes.Bytes.new()
+    }
+    let data = botlib.inspect_turn(c.call + 1, c.thread)
+    if !data.is_empty() {
+        c.call += 1
+        c.turn_obs_call = c.call
+        c.turn_obs = TurnObservation { thread: c.thread.clone(), state: "pending" }
+    }
+    data
+}
+
+priv fn turn_obs_reply(mut c: Client, body: std.json.Value, code: str) {
+    c.turn_obs_call = 0
+    if !code.is_empty() {
+        c.turn_obs.state = "error"
+        c.turn_obs.error = code.clone()
+        return
+    }
+    let result = botlib.field(body, "result")
+    let status = botlib.text(result, "status")
+    if botlib.text(body, "kind") != "turn_observation" || !result.is_object()
+        || (status != "observed" && status != "unavailable") {
+        failure(mut c, "malformed")
+        return
+    }
+    c.turn_obs.thread = botlib.text(body, "thread")
+    c.turn_obs.status = status
+    c.turn_obs.raw = result
+    c.turn_obs.state = "ready"
+}
+
+/// Submit a task on a live operator client. Empty output means no command was issued.
+pub fn Client.submit_task(mut c: Client, epoch: u64, command: str, spec: botlib.TaskSpec) -> std.bytes.Bytes {
+    if !operator_ready(c, epoch, command) || spec.prompt.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let data = botlib.submit_task(c.call + 1, command, spec)
+    submit_kind(mut c, command, "submit_task", move data)
+}
+
+/// Cancel a task and its open subtasks on a live operator client.
+pub fn Client.cancel_task(mut c: Client, epoch: u64, command: str, bot: str, task: str) -> std.bytes.Bytes {
+    if !operator_ready(c, epoch, command) || bot.is_empty() || task.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let data = botlib.cancel_task(c.call + 1, bot, command, task)
+    submit_kind(mut c, command, "cancel_task", move data)
+}
+
+/// Capture a loose thought on a live operator client.
+pub fn Client.capture(mut c: Client, epoch: u64, command: str, spec: botlib.CaptureSpec) -> std.bytes.Bytes {
+    if !operator_ready(c, epoch, command) || spec.text.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let data = botlib.capture(c.call + 1, command, spec)
+    submit_kind(mut c, command, "capture", move data)
+}

@@ -80,3 +80,184 @@ pub fn item_output(call: u64, thread: str, item: str) -> std.bytes.Bytes {
     let i = std.json.encode(item)
     frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"item_output\",\"thread\":$t,\"item\":$i}}")
 }
+
+/// Free-text reply to an open agent decision.
+pub struct TextAnswer {
+    pub id: str,
+    pub text: str,
+}
+
+/// Optional target fields for submit_task. Empty optional strings are omitted on the wire.
+pub struct TaskSpec {
+    pub prompt: str,
+    pub bot: str = "",
+    pub project: str = "",
+    pub title: str = "",
+}
+
+/// Ordering link between two tasks for bot_command order_task.
+pub struct OrderSpec {
+    pub task: str,
+    pub after: str,
+    pub kind: str = "start_after",
+    pub remove: bool = false,
+}
+
+/// Optional target fields for capture. Empty optional strings are omitted on the wire.
+pub struct CaptureSpec {
+    pub text: str,
+    pub bot: str = "",
+    pub project: str = "",
+}
+
+priv fn project_selector(project: str) -> str {
+    let encoded = std.json.encode(project)
+    if project.starts_with("/") {
+        "{\"kind\":\"path\",\"path\":$encoded}"
+    } else {
+        "{\"kind\":\"name\",\"name\":$encoded}"
+    }
+}
+
+priv fn bot_command_frame(call: u64, bot: str, command: str, body: str) -> std.bytes.Bytes {
+    let b = std.json.encode(bot)
+    let c = std.json.encode(command)
+    frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"bot_command\",\"bot\":$b,\"command_id\":$c,\"command\":$body}}")
+}
+
+/// Answer an open agent decision with free text.
+pub fn answer_text(call: u64, thread: str, command: str, reply: TextAnswer) -> std.bytes.Bytes {
+    let target = std.json.encode(reply.id)
+    let words = std.json.encode(reply.text)
+    command_frame(call, thread, command, "{\"type\":\"answer_decision\",\"decision\":$target,\"answer\":{\"kind\":\"text\",\"text\":$words}}")
+}
+
+/// Read one task in full.
+pub fn read_task(call: u64, task: str) -> std.bytes.Bytes {
+    let id = std.json.encode(task)
+    frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"read_task\",\"task\":$id}}")
+}
+
+/// Submit work to a bot as a task, omitting empty optional bot, project, and title fields.
+pub fn submit_task(call: u64, command: str, spec: TaskSpec) -> std.bytes.Bytes {
+    let c = std.json.encode(command)
+    let p = std.json.encode(spec.prompt)
+    let body = "{\"method\":\"submit_task\",\"command_id\":$c,\"prompt\":$p"
+    if !spec.bot.is_empty() {
+        let b = std.json.encode(spec.bot)
+        body.push(",\"bot\":$b")
+    }
+    if !spec.project.is_empty() {
+        let proj = project_selector(spec.project)
+        body.push(",\"project\":$proj")
+    }
+    if !spec.title.is_empty() {
+        let t = std.json.encode(spec.title)
+        body.push(",\"title\":$t")
+    }
+    body.push("}")
+    frame("{\"type\":\"request\",\"id\":$call,\"body\":$body}")
+}
+
+/// Cancel a task and every open task under it.
+pub fn cancel_task(call: u64, bot: str, command: str, task: str) -> std.bytes.Bytes {
+    let t = std.json.encode(task)
+    bot_command_frame(call, bot, command, "{\"command\":\"cancel_task\",\"task\":$t}")
+}
+
+/// Order one task after another, or remove an existing ordering link.
+pub fn order_task(call: u64, bot: str, command: str, spec: OrderSpec) -> std.bytes.Bytes {
+    let t = std.json.encode(spec.task)
+    let a = std.json.encode(spec.after)
+    let body = "{\"command\":\"order_task\",\"task\":$t,\"after\":$a"
+    if !spec.kind.is_empty() {
+        let k = std.json.encode(spec.kind)
+        body.push(",\"kind\":$k")
+    }
+    if spec.remove {
+        body.push(",\"remove\":true")
+    }
+    body.push("}")
+    bot_command_frame(call, bot, command, body)
+}
+
+/// Capture a loose thought for a bot, omitting empty optional bot and project fields.
+pub fn capture(call: u64, command: str, spec: CaptureSpec) -> std.bytes.Bytes {
+    let c = std.json.encode(command)
+    let tx = std.json.encode(spec.text)
+    let body = "{\"method\":\"capture\",\"command_id\":$c,\"text\":$tx"
+    if !spec.bot.is_empty() {
+        let b = std.json.encode(spec.bot)
+        body.push(",\"bot\":$b")
+    }
+    if !spec.project.is_empty() {
+        let proj = project_selector(spec.project)
+        body.push(",\"project\":$proj")
+    }
+    body.push("}")
+    frame("{\"type\":\"request\",\"id\":$call,\"body\":$body}")
+}
+
+/// Ask what the server is and offers, optionally scoped to a project selector.
+pub fn describe_server(call: u64, project: str) -> std.bytes.Bytes {
+    if project.is_empty() {
+        return frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"describe_server\"}}")
+    }
+    let proj = project_selector(project)
+    frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"describe_server\",\"project\":$proj}}")
+}
+
+/// Inspect live turn observations for a plain session thread.
+pub fn inspect_turn(call: u64, thread: str) -> std.bytes.Bytes {
+    let t = std.json.encode(thread)
+    frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"inspect_turn\",\"thread\":$t}}")
+}
+
+/// Read the saved settings projection for a bot.
+pub fn read_bot_settings(call: u64, bot: str) -> std.bytes.Bytes {
+    let b = std.json.encode(bot)
+    frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"read_bot_settings\",\"bot\":$b}}")
+}
+
+/// Save conditional bot setting edits against an expected revision.
+pub fn save_bot_settings(call: u64, bot: str, expected_revision: str, edits_json: str) -> std.bytes.Bytes {
+    if edits_json.is_empty() { return std.bytes.Bytes.new() }
+    let b = std.json.encode(bot)
+    let r = std.json.encode(expected_revision)
+    frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"save_bot_settings\",\"bot\":$b,\"expected_revision\":$r,\"edits\":$edits_json}}")
+}
+
+/// Send a ProjectCommand JSON body for a project.
+pub fn project_command(call: u64, project: str, command: str, body_json: str) -> std.bytes.Bytes {
+    if body_json.is_empty() { return std.bytes.Bytes.new() }
+    let p = std.json.encode(project)
+    let c = std.json.encode(command)
+    frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"project_command\",\"project\":$p,\"command_id\":$c,\"command\":$body_json}}")
+}
+
+/// Run an agent tool command on the daemon's agent_command endpoint.
+pub fn agent_command(call: u64, tool: str, arguments_json: str) -> std.bytes.Bytes {
+    let t = std.json.encode(tool)
+    if arguments_json.is_empty() {
+        return frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"agent_command\",\"tool\":$t}}")
+    }
+    frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"agent_command\",\"tool\":$t,\"arguments\":$arguments_json}}")
+}
+
+/// Archive or unarchive a thread.
+pub fn set_archived(call: u64, thread: str, command: str, archived: bool) -> std.bytes.Bytes {
+    let flag = if archived { "true" } else { "false" }
+    command_frame(call, thread, command, "{\"type\":\"set_archived\",\"archived\":$flag}")
+}
+
+/// Rename a thread.
+pub fn rename_thread(call: u64, thread: str, command: str, title: str) -> std.bytes.Bytes {
+    let t = std.json.encode(title)
+    command_frame(call, thread, command, "{\"type\":\"rename\",\"title\":$t}")
+}
+
+/// Set a thread's permission mode for the next turn that starts.
+pub fn set_permission_mode(call: u64, thread: str, command: str, mode: str) -> std.bytes.Bytes {
+    let m = std.json.encode(mode)
+    command_frame(call, thread, command, "{\"type\":\"set_permission_mode\",\"mode\":$m}")
+}

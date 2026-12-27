@@ -75,6 +75,11 @@ pub struct Client {
     pub threads: Vec<Thread> = [],
     pub output: Output = Output {},
     priv output_call: u64 = 0,
+    pub task_read: TaskRead = TaskRead {},
+    priv task_read_call: u64 = 0,
+    pub turn_obs: TurnObservation = TurnObservation {},
+    priv turn_obs_call: u64 = 0,
+    priv action_kind: str = "",
     priv catalog: bool = false,
     priv binding: Host = Host {},
     priv project: str = "",
@@ -161,11 +166,16 @@ priv fn ready(c: Client, epoch: u64, command: str) -> bool {
 }
 
 priv fn submit(mut c: Client, command: str, move data: std.bytes.Bytes) -> std.bytes.Bytes {
+    submit_kind(mut c, command, "", move data)
+}
+
+priv fn submit_kind(mut c: Client, command: str, kind: str, move data: std.bytes.Bytes) -> std.bytes.Bytes {
     if data.is_empty() {
         c.error = "too_large"
     } else {
         c.call += 1
         c.action_call = c.call
+        c.action_kind = kind.clone()
         c.inflight = command.clone()
         c.result = ""
         c.error = ""
@@ -202,6 +212,23 @@ pub fn Client.answer(mut c: Client, epoch: u64, command: str, id: str, option: s
     }
     if matches != 1 { return std.bytes.Bytes.new() }
     let data = botlib.answer(c.call + 1, c.thread, command, id, option, agent)
+    if !data.is_empty() { c.answered = id.clone() }
+    submit(mut c, command, move data)
+}
+
+/// Answer an open agent decision with free text. Harness requests cannot be answered as text.
+pub fn Client.answer_text(mut c: Client, epoch: u64, command: str, id: str, text: str) -> std.bytes.Bytes {
+    if !ready(c, epoch, command) || id.is_empty() || text.is_empty() || c.answered == id {
+        return std.bytes.Bytes.new()
+    }
+    let matches: u64 = 0
+    for p in c.pending {
+        if p.id == id && p.agent {
+            matches += 1
+        }
+    }
+    if matches != 1 { return std.bytes.Bytes.new() }
+    let data = botlib.answer_text(c.call + 1, c.thread, command, botlib.TextAnswer { id: id.clone(), text: text.clone() })
     if !data.is_empty() { c.answered = id.clone() }
     submit(mut c, command, move data)
 }
