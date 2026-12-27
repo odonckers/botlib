@@ -1,4 +1,8 @@
-"""Drive a native consumer and a Rust bridge in a disposable botd home."""
+"""LEGACY (pending Phase 1): Drive a native consumer and a Rust bridge in a disposable botd home.
+
+This script still imports the removed Python SDK (`botd` and `tests.test_botd`) and is
+retained as reference until Phase 1 replaces it with a pure-Blood live harness.
+"""
 
 import asyncio
 import os

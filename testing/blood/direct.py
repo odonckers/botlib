@@ -6,7 +6,7 @@ import sys
 import tempfile
 import time
 
-from botd import encode_frame
+from wire_ref import encode_frame
 from replay import CORPUS, process, step
 
 
