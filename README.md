@@ -127,7 +127,11 @@ The script checks `server.blood` against `protocol/server-frame.json`, fetches l
 
 To regenerate server tags after an intentional protocol sync, run `python3 testing/blood/schema.py`.
 
-`testing/blood/live.py` and `testing/blood/direct_live.py` are legacy scripts that still import the removed Python SDK and are pending Phase 1 replacement with a pure-Blood live harness.
+To run the live harness against a pure-Blood `botd` binary and a disposable PostgreSQL cluster, set `BOTD_BIN` (and optionally `BOTD_SCHEMA`, which defaults to `../botd/store/initialize.sql` when present):
+
+```sh
+BOTD_BIN=/path/to/botd bash testing/verify.sh
+```
 
 ## License
 

@@ -52,4 +52,10 @@ test "$code" -eq 2
 test ! -s "${TMP_DIR}/route-wire"
 echo "PASS botroute missing host refused (exit 2, empty wire)"
 
-echo "==> All Phase 0 offline checks passed"
+if [ -n "${BOTD_BIN:-}" ]; then
+    echo "==> Running live test against pure-Blood botd (${BOTD_BIN})"
+    python3 testing/blood/live.py "${TMP_DIR}/wire-probe"
+    echo "==> All offline and live checks passed"
+else
+    echo "==> All offline checks passed (set BOTD_BIN to run live test)"
+fi

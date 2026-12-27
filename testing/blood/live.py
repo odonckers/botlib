@@ -1,303 +1,366 @@
-"""LEGACY (pending Phase 1): Drive a native consumer and a Rust bridge in a disposable botd home.
+"""Drive pure-Blood botlib (wire-probe) against a live pure-Blood botd daemon.
 
-This script still imports the removed Python SDK (`botd` and `tests.test_botd`) and is
-retained as reference until Phase 1 replaces it with a pure-Blood live harness.
+Requires BOTD_BIN pointing to a built pure-Blood `botd` executable.
+Uses a disposable PostgreSQL cluster initialized with BOTD_SCHEMA
+(defaulting to sibling ../botd/store/initialize.sql when present) and a
+private 0700 XDG directory under /private/tmp (or system temp).
+
+When BOTD_BIN is unset, exits 0 after printing a skip message.
 """
 
-import asyncio
+from __future__ import annotations
+
 import os
+from pathlib import Path
 import shutil
+import socket
+import subprocess
 import sys
+import tempfile
+import time
 
-from botd import FrameReader, apply_delta, apply_thread_record, command_id, encode_frame, thread_from_snapshot
 from replay import process, step
-from tests.test_botd import Server, create_thread, local, new_project, settled
+from wire_ref import FrameReader, command_id, encode_frame
 
 
-def write(bridge, state):
-    bridge.stdin.write(bytes.fromhex(state["wire"]))
-    bridge.stdin.flush()
+class WireClient:
+    """Minimal stdlib-only Wire v1 Unix socket client."""
+
+    def __init__(self, path: Path, timeout: float = 5.0) -> None:
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(timeout)
+        self.sock.connect(str(path))
+        self.reader = FrameReader()
+        self.queue: list[dict] = []
+
+    def send(self, frame: dict) -> None:
+        self.sock.sendall(encode_frame(frame))
+
+    def read(self) -> dict:
+        while not self.queue:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise AssertionError("daemon closed socket unexpectedly")
+            self.queue.extend(self.reader.push(chunk))
+        return self.queue.pop(0)
+
+    def hello(self) -> dict:
+        self.send({"type": "hello", "protocol": 1, "client": "botlib-live"})
+        reply = self.read()
+        assert reply.get("type") == "hello", reply
+        assert reply.get("role") == "operator", reply
+        assert isinstance(reply.get("log_id"), str) and reply["log_id"], reply
+        return reply
+
+    def request(self, req_id: int, method: str, **fields) -> None:
+        self.send({"type": "request", "id": req_id, "body": {"method": method, **fields}})
+
+    def result(self, req_id: int) -> dict:
+        while True:
+            msg = self.read()
+            if msg.get("type") == "error" and msg.get("id") == req_id:
+                raise AssertionError(f"request {req_id} failed: {msg}")
+            if msg.get("type") == "response" and msg.get("id") == req_id:
+                return msg["body"]
+
+    def close(self) -> None:
+        self.sock.close()
 
 
-def pump(probe, bridge, until):
-    while True:
-        data = bridge.stdout.read1(65536)
-        assert data, "bridge closed"
-        state = step(probe, "feed", data=data.hex())
-        assert not state["error"], state
-        write(bridge, state)
+def poll(probe, until, timeout: float = 10.0) -> dict:
+    end = time.monotonic() + timeout
+    state = {}
+    while time.monotonic() < end:
+        state = step(probe, "poll")
         if until(state):
             return state
+        assert not state["error"], state
+    raise AssertionError(f"timed out waiting for probe state; last={state}")
 
 
-async def check_inventory(ref, project, executable, route, env, chief):
-    info = await ref.request({"method": "describe_server"})
-    defaults = info["defaults"]
-    thread = command_id()
-    title = 'Session "Hudson" 🌄'
-    with process([executable, "test-route", "--inventory"]) as probe:
-        with process(route, env) as bridge:
-            write(bridge, step(probe, "open"))
-            before = pump(probe, bridge, lambda s: s["live"])
-            assert any(
-                b["id"] == chief["id"] and b["standing_thread"] == chief["standing_thread"] for b in before["bots"]
-            )
-            assert not step(probe, "reopen", epoch=before["epoch"], thread=thread)["wire"]
-            request = step(
-                probe,
-                "create",
-                epoch=before["epoch"],
-                command=command_id(),
-                thread=thread,
-                project=project,
-                title=title,
-                model=defaults["model"]["model"],
-                profile=defaults.get("profile") or info["profiles"][0]["profile"],
-            )
-            assert request["wire"]
-            write(bridge, request)
-            created = pump(
-                probe,
-                bridge,
-                lambda s: s["result"] == "accepted" and any(t["id"] == thread for t in s["threads"]),
-            )
-            (row,) = [t for t in created["threads"] if t["id"] == thread]
-            assert row["title"] == title and row["project"] == project and not row["bot"]
-            actual = await ref.thread(thread).until(lambda t: t.thread is not None, live=True)
-            assert actual.thread["title"] == title and actual.thread["project"] == project
-            assert not step(probe, "reopen", epoch=before["epoch"], thread=thread)["wire"]
-            opened = step(probe, "reopen", epoch=created["epoch"], thread=thread)
-            assert opened["wire"]
-        with process(route, env) as fresh:
-            write(fresh, opened)
-            view = pump(probe, fresh, lambda s: s["live"])
-            assert view["exists"] and view["thread"] == thread and view["log"] == before["log"]
-            write(fresh, step(probe, "output", epoch=view["epoch"], item=command_id()))
-            missing = pump(probe, fresh, lambda s: s["output_state"] != "pending")
-            assert missing["output_state"] == "absent" and missing["output"] is None
-        print("PASS inventory, create, stale selection, pinned reopen and absent output")
+def start_daemon(botd_bin: Path, env: dict[str, str], sock_path: Path) -> subprocess.Popen:
+    proc = subprocess.Popen(
+        [str(botd_bin), "serve"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+            raise AssertionError(f"botd exited early (code={proc.returncode}): {stderr}")
+        if sock_path.exists():
+            try:
+                client = WireClient(sock_path, timeout=1.0)
+                client.close()
+                return proc
+            except OSError:
+                pass
+        time.sleep(0.05)
+    proc.terminate()
+    proc.wait(timeout=5)
+    raise TimeoutError(f"botd socket did not become ready at {sock_path}")
 
 
-async def check_stream(ref, project, executable, route, env):
-    thread = await create_thread(ref, project, "Streaming")
-    with process([executable, thread]) as probe, process(route, env) as bridge:
-        write(bridge, step(probe, "open"))
-        ready = pump(probe, bridge, lambda s: s["live"])
-        view = await ref.thread(thread).until(lambda t: t.thread is not None, live=True)
-        reference = thread_from_snapshot(view.stream)
-        turn = command_id()
-        write(
-            bridge,
-            step(
-                probe,
-                "send",
-                epoch=ready["epoch"],
-                command=command_id(),
-                turn=turn,
-                item=command_id(),
-                text="fix the test",
-            ),
-        )
-        reader = FrameReader()
-        streamed = False
-        while True:
-            data = bridge.stdout.read1(65536)
-            assert data
-            for frame in reader.push(data):
-                state = step(probe, "feed", data=encode_frame(frame).hex())
-                assert not state["error"]
-                write(bridge, state)
-                if frame["type"] == "delta":
-                    reference = apply_delta(reference, frame["delta"])
-                    streamed = True
-                elif frame["type"] == "event":
-                    reference = apply_thread_record(reference, frame["body"])
-                    assert reference is not None
-                assert [(x["turn"], x["id"], x["kind"], x["text"]) for x in state["streaming"]] == [
-                    (x.turn, x.item, x.channel, x.text) for x in reference.streaming
-                ]
-                if settled(turn)(reference):
-                    assert streamed and not state["streaming"]
-                    assert state["version"] == reference.stream["version"]
-                    assert any(i["kind"] == "command" and i["status"] for i in state["items"])
-                    item = next(i["id"] for i in state["items"] if i["kind"] == "command")
-                    expected = await ref.request({"method": "item_output", "thread": thread, "item": item})
-                    write(bridge, step(probe, "output", epoch=state["epoch"], item=item))
-                    read = pump(probe, bridge, lambda s: s["output_state"] != "pending")
-                    assert read["output_state"] == "ready" and read["output"] == expected["result"]
-                    print("PASS real streaming, tool progress and settlement agree with Python")
-                    return
+def stop_daemon(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            code = proc.wait(timeout=5)
+            assert code == 0, f"botd exited with code {code}"
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+            raise
 
 
-async def check_loss_and_cancel(ref, project, executable, route, env):
-    thread = await create_thread(ref, project, "Transport", permission_mode="approval_required")
-    running, queued, command = command_id(), command_id(), command_id()
-    with process([executable, thread]) as probe:
-        with process(route, env) as bridge:
-            write(bridge, step(probe, "open"))
-            ready = pump(probe, bridge, lambda s: s["live"])
-            submitted = step(
-                probe,
-                "send",
-                epoch=ready["epoch"],
-                command=command,
-                turn=running,
-                item=command_id(),
-                text="approval: hold",
-            )
-            write(bridge, submitted)
-            # Observe the commit independently, without delivering the reply to Blood.
-            view = ref.thread(thread)
-            await view.until(lambda t: any(not r.get("resolution") for r in t.thread["requests"]), live=True)
-        lost = step(probe, "lost")
-        assert lost["unknown"] == command and lost["result"] == "outcome_unknown"
-        with process(route, env) as fresh:
-            write(fresh, step(probe, "open"))
-            resumed = pump(probe, fresh, lambda s: s["live"])
-            assert len(resumed["turns"]) == 1 and len(resumed["pending"]) == 1
-            assert resumed["unknown"] == command
-            assert not step(
-                probe,
-                "send",
-                epoch=resumed["epoch"],
-                command=command,
-                turn=running,
-                item=command_id(),
-                text="duplicate",
-            )["wire"]
-            # Python observed this exact turn on the original daemon before disconnect.
-            assert resumed["turns"][0]["id"] == running and resumed["log"] == ref.hello["log_id"]
-            resumed = step(probe, "reconciled", epoch=resumed["epoch"], command=command)
-            assert not resumed["unknown"]
-            write(
-                fresh,
-                step(
-                    probe,
-                    "send",
-                    epoch=resumed["epoch"],
-                    command=command_id(),
-                    turn=queued,
-                    item=command_id(),
-                    text="queued",
-                ),
-            )
-            state = pump(probe, fresh, lambda s: len(s["turns"]) == 2 and s["result"] == "accepted")
-            assert state["turns"][-1]["phase"] == "queued"
-            for turn, kind, phase in [(queued, "cancel_queued_turn", "cancelled"), (running, "interrupt", "settled")]:
-                action = step(probe, "cancel", epoch=state["epoch"], command=command_id(), turn=turn)
-                (request,) = FrameReader().push(bytes.fromhex(action["wire"]))
-                assert request["body"]["command"]["type"] == kind
-                write(fresh, action)
-                state = pump(
-                    probe,
-                    fresh,
-                    lambda s, turn=turn, phase=phase: (
-                        s["result"] == "accepted" and any(t["id"] == turn and t["phase"] == phase for t in s["turns"])
-                    ),
-                )
-            actual = await view.until(settled(running), live=True)
-            assert actual.thread["turns"][-1]["state"]["phase"] == "cancelled"
-            assert not state["pending"]
-            print("PASS lost reply after real commit, reconnect, queued cancellation and running interrupt")
+def default_schema_path() -> Path | None:
+    candidate = Path(__file__).resolve().parents[3] / "botd" / "store" / "initialize.sql"
+    return candidate if candidate.is_file() else None
 
 
-async def run(server, executable):
-    ref = await local(server)
+def resolve_schema() -> Path:
+    raw = os.environ.get("BOTD_SCHEMA", "").strip()
+    if raw:
+        path = Path(raw).resolve()
+        if not path.is_file():
+            raise SystemExit(f"BOTD_SCHEMA does not exist: {path}")
+        return path
+    found = default_schema_path()
+    if found is not None:
+        return found
+    raise SystemExit("BOTD_SCHEMA is unset and sibling ../botd/store/initialize.sql was not found")
+
+
+def make_private_dirs(home: Path) -> dict[str, Path]:
+    dirs = {
+        "config": home / "c",
+        "data": home / "d",
+        "state": home / "s",
+        "runtime": home / "r",
+    }
+    for d in dirs.values():
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+    return dirs
+
+
+def run_live(probe_bin: str, botd_bin: Path, schema_path: Path) -> None:
+    tmp_base = "/private/tmp" if Path("/private/tmp").is_dir() else None
+    home = Path(tempfile.mkdtemp(prefix="botlib-l.", dir=tmp_base)).resolve()
+    os.chmod(home, 0o700)
+    pg_dir = home / "pg"
+    pg_env = {
+        "HOME": str(home),
+        "PATH": os.environ["PATH"],
+        "PGHOST": str(home),
+        "PGDATABASE": "postgres",
+        "LC_ALL": "C",
+    }
+
+    def pg_run(*args) -> None:
+        subprocess.run(args, check=True, env=pg_env, stdout=subprocess.DEVNULL, timeout=30)
+
+    pg_started = False
+    daemon: subprocess.Popen | None = None
+    old_umask = os.umask(0o077)
     try:
-        route = [os.environ["BOTD_BIN"], "bridge"]
-        with process([executable, "test-route", "chief"]) as resolver, process(route, server.env) as link:
-            write(link, step(resolver, "open"))
-            state = pump(resolver, link, lambda s: s["live"])
-            shell = await ref.shell().until(lambda s: bool(s.get("bots")), live=True)
-            (chief,) = [bot for bot in shell["bots"] if bot["name"] == "chief"]
-            assert state["bot"] == chief["id"] and state["thread"] == chief["standing_thread"]
-            assert state["log"] == ref.hello["log_id"]
-            project = await new_project(ref, server, "blood")
-            reader = FrameReader()
-            while True:
-                data = link.stdout.read1(65536)
-                assert data
-                state = step(resolver, "feed", data=data.hex())
-                assert state["live"] and not state["error"]
-                if any(f["type"] == "event" and f["subscription"] == 1 for f in reader.push(data)):
-                    break
-            assert not step(resolver, "lost")["bot"]
-            print("PASS operator resolution, real management event, clear on disconnect")
-        await check_inventory(ref, project, executable, route, server.env, chief)
-        thread = command_id()
-        with process([executable, thread]) as before, process(route, server.env) as raw:
-            write(raw, step(before, "open"))
-            empty = pump(before, raw, lambda s: s["live"])
-            assert empty["version"] == 0 and not empty["exists"]
-            assert not step(
-                before,
-                "send",
-                epoch=empty["epoch"],
-                command=command_id(),
-                turn=command_id(),
-                item=command_id(),
-                text="early",
-            )["wire"]
-            await create_thread(ref, project, "Blood", thread, permission_mode="approval_required")
-            created = pump(before, raw, lambda s: s["live"] and s["exists"])
-            assert created["version"] > 0
-            print("PASS empty stream before creation, disabled send and fresh snapshot after creation")
-        with process([executable, thread]) as probe, process(route, server.env) as bridge:
-            hello = step(probe, "open")
-            assert bytes.fromhex(hello["wire"]) == encode_frame(
-                {"type": "hello", "protocol": 1, "client": "botlib-blood 0.1.0"}
+        pg_run("initdb", "-D", str(pg_dir), "-A", "trust", "--no-locale", "-E", "UTF8")
+        pg_run(
+            "pg_ctl",
+            "-D",
+            str(pg_dir),
+            "-l",
+            str(home / "postgres.log"),
+            "-o",
+            f"-k '{home}' -c listen_addresses='' -c unix_socket_permissions=0700",
+            "start",
+        )
+        pg_started = True
+        pg_run(
+            "psql",
+            "-X",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-c",
+            "CREATE ROLE writer LOGIN NOSUPERUSER;"
+            "REVOKE EXECUTE ON FUNCTION pg_try_advisory_lock(integer,integer),"
+            "pg_try_advisory_xact_lock(integer,integer) FROM PUBLIC;"
+            "GRANT CREATE ON SCHEMA public TO writer",
+        )
+        pg_run("psql", "-X", "-U", "writer", "-v", "ON_ERROR_STOP=1", "-f", str(schema_path))
+
+        dirs = make_private_dirs(home)
+        db_url = f"host='{home}' dbname=postgres user=writer"
+        daemon_env = {
+            "HOME": str(home),
+            "PATH": os.environ["PATH"],
+            "USER": os.environ.get("USER", "tester"),
+            "XDG_CONFIG_HOME": str(dirs["config"]),
+            "XDG_DATA_HOME": str(dirs["data"]),
+            "XDG_STATE_HOME": str(dirs["state"]),
+            "XDG_RUNTIME_DIR": str(dirs["runtime"]),
+            "BOTD_DATABASE_URL": db_url,
+        }
+        sock_path = dirs["runtime"] / "botd" / "server.sock"
+
+        # 1. Start daemon and verify operator hello + management snapshot + seed project.
+        daemon = start_daemon(botd_bin, daemon_env, sock_path)
+        ctrl = WireClient(sock_path)
+        try:
+            hello = ctrl.hello()
+            log_id = hello["log_id"]
+            assert isinstance(hello.get("server"), str) and hello["server"], hello
+
+            ctrl.request(1, "subscribe_management", subscription=1)
+            snap = ctrl.read()
+            assert snap.get("type") == "snapshot" and snap.get("subscription") == 1, snap
+            assert snap["body"].get("kind") == "shell", snap
+            assert "threads" in snap["body"] and "bots" in snap["body"], snap
+            sub_res = ctrl.result(1)
+            assert sub_res.get("kind") == "subscribed", sub_res
+
+            project_id = command_id()
+            ctrl.request(
+                2,
+                "project_command",
+                project=project_id,
+                command_id=command_id(),
+                command={"type": "create", "title": "Highlands", "root": str(home)},
             )
-            write(bridge, hello)
-            ready = pump(probe, bridge, lambda s: s["live"])
-            turn = command_id()
-            sent = step(
-                probe,
+            proj_res = ctrl.result(2)
+            assert proj_res.get("result") == "accepted", proj_res
+            print("PASS hello (operator, log_id), subscribe_management snapshot, project create")
+        finally:
+            ctrl.close()
+
+        # 2. Drive wire-probe: inventory -> create_session -> reopen -> send_message.
+        thread_id = command_id()
+        title = "Hudson Highlands"
+        turn_id = command_id()
+        item_id = command_id()
+        send_cmd = command_id()
+
+        with process([probe_bin, "--local", str(sock_path), "local", "--inventory"]) as first:
+            step(first, "open")
+            inv = poll(first, lambda s: s["live"])
+            assert inv["log"] == log_id, (inv["log"], log_id)
+
+            created_wire = step(
+                first,
+                "create",
+                epoch=inv["epoch"],
+                command=command_id(),
+                thread=thread_id,
+                project=project_id,
+                title=title,
+                model="test",
+                profile="local",
+            )
+            assert created_wire["wire"], "create_session produced no wire bytes"
+            created = poll(
+                first,
+                lambda s: s["result"] == "accepted" and any(t["id"] == thread_id for t in s["threads"]),
+            )
+            (row,) = [t for t in created["threads"] if t["id"] == thread_id]
+            assert row["title"] == title and row["project"] == project_id, row
+
+            step(first, "reopen", epoch=created["epoch"], thread=thread_id)
+            ready = poll(first, lambda s: s["live"] and s["exists"])
+            assert ready["thread"] == thread_id and ready["log"] == log_id, ready
+
+            sent_wire = step(
+                first,
                 "send",
                 epoch=ready["epoch"],
-                command=command_id(),
-                turn=turn,
-                item=command_id(),
-                text="approval: clean up",
+                command=send_cmd,
+                turn=turn_id,
+                item=item_id,
+                text="fix the test",
             )
-            assert sent["wire"]
-            write(bridge, sent)
-            waiting = pump(probe, bridge, lambda s: s["pending"] and s["result"] == "accepted")
-            request = waiting["pending"][0]
-            view = ref.thread(thread)
-            actual = await view.until(lambda t: any(not r.get("resolution") for r in t.thread["requests"]), live=True)
-            original = next(r for r in actual.thread["requests"] if not r.get("resolution"))
-            assert request["id"] == original["id"]
-            assert request["options"][0]["id"] == original["details"]["options"][0]["id"]
-            choice = {"id": request["id"], "option": request["options"][0]["id"]}
-            assert not step(probe, "answer", epoch=ready["epoch"], command=command_id(), **choice)["wire"]
-            answer = step(probe, "answer", epoch=waiting["epoch"], command=command_id(), **choice)
-            assert answer["wire"]
-            write(bridge, answer)
-            final = pump(probe, bridge, lambda s: s["turns"][-1]["phase"] == "settled" and s["result"] == "accepted")
-            reference = await view.until(settled(turn), live=True)
-            assert not final["pending"]
-            assert any(r["id"] == choice["id"] and r["option"] == choice["option"] for r in final["resolved"])
-            assert final["version"] == reference.stream["version"]
-            assert [i["id"] for i in final["items"]] == [i["id"] for i in reference.thread["items"]]
-            print("PASS hello, subscribe, send, pending approval, stale refusal, answer, settled")
-            step(probe, "lost")
-            with process(route, server.env) as fresh:
-                write(fresh, step(probe, "open"))
-                restored = pump(probe, fresh, lambda s: s["live"])
-                for key in ("items", "turns", "pending", "resolved", "version"):
-                    assert restored[key] == final[key], key
-                print("PASS reconnect snapshot agrees with folded state")
-        await check_stream(ref, project, executable, route, server.env)
-        await check_loss_and_cancel(ref, project, executable, route, server.env)
+            assert sent_wire["wire"], "send_message produced no wire bytes"
+            after_send = poll(
+                first,
+                lambda s: s["result"] == "accepted" and any(t["id"] == turn_id for t in s["turns"]),
+            )
+            assert after_send["version"] > ready["version"], (after_send["version"], ready["version"])
+            print("PASS inventory, create_session, reopen, send_message receipt and projection")
+
+            # 3. Verify live transcript projection on a second independent client.
+            with process([probe_bin, "--local", str(sock_path), thread_id]) as second:
+                step(second, "open")
+                second_state = poll(
+                    second,
+                    lambda s: s["live"] and s["exists"] and any(t["id"] == turn_id for t in s["turns"]),
+                )
+                assert second_state["log"] == log_id, (second_state["log"], log_id)
+                assert second_state["thread"] == thread_id, second_state
+                assert second_state["version"] == after_send["version"], (
+                    second_state["version"],
+                    after_send["version"],
+                )
+                assert second_state["turns"] == after_send["turns"], (
+                    second_state["turns"],
+                    after_send["turns"],
+                )
+                assert second_state["items"] == after_send["items"], (
+                    second_state["items"],
+                    after_send["items"],
+                )
+                print("PASS second client observes committed live transcript projection")
+
+            # 4. Restart daemon and confirm log_id and committed state survive.
+            stop_daemon(daemon)
+            daemon = None
+            disconnected = poll(first, lambda s: not s["live"])
+            assert disconnected["epoch"] > after_send["epoch"], disconnected
+            assert not sock_path.exists(), f"socket left behind at {sock_path}"
+
+            daemon = start_daemon(botd_bin, daemon_env, sock_path)
+            step(first, "open")
+            restored = poll(first, lambda s: s["live"] and s["exists"])
+            assert restored["log"] == log_id, (restored["log"], log_id)
+            assert restored["thread"] == thread_id, restored
+            assert restored["version"] == after_send["version"], (
+                restored["version"],
+                after_send["version"],
+            )
+            assert restored["turns"] == after_send["turns"], (restored["turns"], after_send["turns"])
+            assert restored["items"] == after_send["items"], (restored["items"], after_send["items"])
+            print("PASS daemon restart preserves log_id and committed state")
     finally:
-        ref.close()
+        if daemon is not None:
+            stop_daemon(daemon)
+        if pg_started:
+            subprocess.run(
+                ("pg_ctl", "-D", str(pg_dir), "-m", "fast", "stop"),
+                check=False,
+                env=pg_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+        os.umask(old_umask)
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def main() -> int:
+    raw_bin = os.environ.get("BOTD_BIN", "").strip()
+    if not raw_bin:
+        print("SKIP live test: BOTD_BIN is unset")
+        return 0
+    if len(sys.argv) < 2:
+        raise SystemExit("usage: python3 testing/blood/live.py <path-to-wire-probe>")
+    probe_bin = sys.argv[1]
+    botd_bin = Path(raw_bin).resolve()
+    if not botd_bin.is_file() or not os.access(botd_bin, os.X_OK):
+        raise SystemExit(f"BOTD_BIN is not an executable file: {botd_bin}")
+    schema_path = resolve_schema()
+    run_live(probe_bin, botd_bin, schema_path)
+    return 0
 
 
 if __name__ == "__main__":
-    server = Server()
-    try:
-        server.start()
-        asyncio.run(asyncio.wait_for(run(server, sys.argv[1]), timeout=45))
-    finally:
-        server.stop()
-        shutil.rmtree(server.home, ignore_errors=True)
+    raise SystemExit(main())

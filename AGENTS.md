@@ -9,7 +9,7 @@ Follow [odonckers/conventions](https://github.com/odonckers/conventions) for the
 - Root (`*.blood`, `package.blood`): the `botlib` Blood package.
 - `route/cli/`: the `botroute` SSH bridge opener (`botroute.main`).
 - `protocol/`: pinned Wire v1 schemas (`SOURCE`, `client-frame.json`, `server-frame.json`).
-- `testing/blood/`: `probe` test driver, `schema.py` generator for `server.blood`, synthetic corpus `wire-v1.jsonl`, standalone `wire_ref.py`, and offline test scripts (`local.py`, `direct.py`, `replay.py`). `live.py` and `direct_live.py` are legacy scripts pending Phase 1 (pure-Blood live harness).
+- `testing/blood/`: `probe` test driver, `schema.py` generator for `server.blood`, synthetic corpus `wire-v1.jsonl`, standalone `wire_ref.py`, offline test scripts (`local.py`, `direct.py`, `replay.py`), and `live.py` (stdlib-only live harness against pure-Blood `botd` when `BOTD_BIN` is set).
 - `testing/claude/`: synthetic Claude harness retained for live daemon testing.
 - `testing/verify.sh`: full offline verification runner.
 
