@@ -261,3 +261,49 @@ pub fn set_permission_mode(call: u64, thread: str, command: str, mode: str) -> s
     let m = std.json.encode(mode)
     command_frame(call, thread, command, "{\"type\":\"set_permission_mode\",\"mode\":$m}")
 }
+
+/// Start a Wire v1 session authenticated with a paired device token.
+pub fn hello_with_token(token: str) -> std.bytes.Bytes {
+    if token.is_empty() { return std.bytes.Bytes.new() }
+    let t = std.json.encode(token)
+    frame("{\"type\":\"hello\",\"protocol\":1,\"client\":\"botlib-blood 0.1.0\",\"token\":$t}")
+}
+
+/// Start a Wire v1 pairing hello. Per ClientHello.pair (PairRequest), the wire
+/// carries the HMAC-SHA256 client proof and optional device name, never the raw code.
+pub fn hello_with_pairing_code(proof: str, device_name: str) -> std.bytes.Bytes {
+    if proof.is_empty() { return std.bytes.Bytes.new() }
+    let p = std.json.encode(proof)
+    if device_name.is_empty() {
+        return frame("{\"type\":\"hello\",\"protocol\":1,\"client\":\"botlib-blood 0.1.0\",\"pair\":{\"proof\":$p}}")
+    }
+    let n = std.json.encode(device_name)
+    frame("{\"type\":\"hello\",\"protocol\":1,\"client\":\"botlib-blood 0.1.0\",\"pair\":{\"proof\":$p,\"name\":$n}}")
+}
+
+/// Create a one-time pairing code for a TCP device. Empty optional fields are omitted.
+pub fn create_pairing_code(call: u64, label: str, role: str) -> std.bytes.Bytes {
+    let body = "{\"method\":\"create_pairing_code\""
+    if !label.is_empty() {
+        let l = std.json.encode(label)
+        body.push(",\"label\":$l")
+    }
+    if !role.is_empty() {
+        let r = std.json.encode(role)
+        body.push(",\"role\":$r")
+    }
+    body.push("}")
+    frame("{\"type\":\"request\",\"id\":$call,\"body\":$body}")
+}
+
+/// List paired devices on the daemon.
+pub fn list_devices(call: u64) -> std.bytes.Bytes {
+    frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"list_devices\"}}")
+}
+
+/// Forget a paired device and close its open connections.
+pub fn revoke_device(call: u64, device: str) -> std.bytes.Bytes {
+    if device.is_empty() { return std.bytes.Bytes.new() }
+    let d = std.json.encode(device)
+    frame("{\"type\":\"request\",\"id\":$call,\"body\":{\"method\":\"revoke_device\",\"device\":$d}}")
+}

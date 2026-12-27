@@ -32,11 +32,40 @@ pub fn step(mut c: botlib.client.Client, v: std.json.Value) -> std.bytes.Bytes {
 }
 
 /// Synthetic test driver for replay and direct local sessions.
-pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let args = std.os.args()
     if args.is_empty() { return }
     if args[0] == "--socket" {
         provide { std.os.Libc } { assert socket_main() == 0 }
+        return
+    }
+    if args[0] == "--remote" {
+        // --remote tcp <uri> <thread> [token]
+        // --remote bridge <thread> <program> [args...]
+        let mode = args[1]
+        if mode == "tcp" {
+            let .Some(.Tcp { target }) = botlib.transport.parse_endpoint(args[2]) else { assert false; return }
+            if args.len() >= 5 { target.token = args[4].clone() }
+            let c = botlib.client.open(args[3])
+            provide { std.os.Libc } {
+                let s = botlib.transport.remote_session(.Tcp { target: target }, move c)
+                defer botlib.transport.RemoteSession.close(move s)
+                drive_remote(mut s)?
+            }
+            return
+        }
+        if mode == "bridge" {
+            let bargs: Vec<str> = []
+            for i in 4..args.len() { bargs.push(args[i].clone()) }
+            let c = botlib.client.open(args[2])
+            provide { std.os.Libc } {
+                let s = botlib.transport.remote_session(.Bridge { program: args[3].clone(), args: bargs }, move c)
+                defer botlib.transport.RemoteSession.close(move s)
+                drive_remote(mut s)?
+            }
+            return
+        }
+        assert false
         return
     }
     let direct = args[0] == "--local"
@@ -59,6 +88,22 @@ priv fn drive(mut s: botlib.local.Session, direct: bool) needs { std.os.Libc, st
             if b == 10 {
                 let request = std.json.Value.parse(line.to_str()?)?
                 let out = if direct { local_step(mut s, request) } else { step(mut s.client, request) }
+                report(s.client, out)?
+                line.clear()
+            } else { line.push_byte(b) }
+        }
+        chunk.clear()
+    }
+}
+
+priv fn drive_remote(mut s: botlib.transport.RemoteSession) needs { std.os.Libc, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut chunk)? > 0 {
+        for b in chunk.view_of() {
+            if b == 10 {
+                let request = std.json.Value.parse(line.to_str()?)?
+                let out = remote_step(mut s, request)
                 report(s.client, out)?
                 line.clear()
             } else { line.push_byte(b) }
