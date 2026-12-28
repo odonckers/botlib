@@ -31,27 +31,41 @@ pub const COL_PALE: u32 = 0xffac93u32
 pub const COL_SNOW: u32 = 0xffdad0u32
 pub const COL_IVORY: u32 = 0xfff3e8u32
 
-/// Semantic color roles derived from the Hudson Highlands palette.
+// Neutral native OS chrome tokens so UIs feel calm and native while reserving
+// Hudson Highlands crimson/wine strictly for intentional dither-gradient elements.
+pub const COL_NATIVE_BG: u32 = 0x111214u32
+pub const COL_NATIVE_SURFACE: u32 = 0x17181cu32
+pub const COL_NATIVE_ELEVATED: u32 = 0x1e2026u32
+pub const COL_NATIVE_SELECTED: u32 = 0x262932u32
+pub const COL_NATIVE_BORDER: u32 = 0x2b2e37u32
+pub const COL_NATIVE_BORDER_STRONG: u32 = 0x3e4350u32
+pub const COL_NATIVE_TEXT: u32 = 0xf2f3f5u32
+pub const COL_NATIVE_TEXT_SEC: u32 = 0xc5cad3u32
+pub const COL_NATIVE_TEXT_MUTED: u32 = 0x868d9cu32
+pub const COL_NATIVE_OK: u32 = 0x4cc38au32
+pub const COL_NATIVE_WARN: u32 = 0xe5a94cu32
+
+/// Semantic color roles combining native neutral chrome with Hudson Highlands accents.
 @derive(Copy, Eq)
 pub struct HighlandsTheme {
-    pub bg_canvas: u32 = COL_INK,
-    pub bg_surface: u32 = COL_DARK,
-    pub bg_elevated: u32 = COL_DEEP,
-    pub bg_selected: u32 = COL_WINE,
-    pub border_subtle: u32 = COL_RIDGE_DARK,
-    pub border_active: u32 = COL_CLAY,
+    pub bg_canvas: u32 = COL_NATIVE_BG,
+    pub bg_surface: u32 = COL_NATIVE_SURFACE,
+    pub bg_elevated: u32 = COL_NATIVE_ELEVATED,
+    pub bg_selected: u32 = COL_NATIVE_SELECTED,
+    pub border_subtle: u32 = COL_NATIVE_BORDER,
+    pub border_active: u32 = COL_NATIVE_BORDER_STRONG,
     pub accent_primary: u32 = COL_FIRE,
     pub accent_bright: u32 = COL_RED,
     pub accent_soft: u32 = COL_ROSE,
-    pub text_primary: u32 = COL_IVORY,
-    pub text_secondary: u32 = COL_SNOW,
-    pub text_muted: u32 = COL_PALE,
-    pub status_ok: u32 = COL_WARM,
-    pub status_warn: u32 = COL_SKY_HORIZON,
-    pub status_err: u32 = COL_RED,
+    pub text_primary: u32 = COL_NATIVE_TEXT,
+    pub text_secondary: u32 = COL_NATIVE_TEXT_SEC,
+    pub text_muted: u32 = COL_NATIVE_TEXT_MUTED,
+    pub status_ok: u32 = COL_NATIVE_OK,
+    pub status_warn: u32 = COL_NATIVE_WARN,
+    pub status_err: u32 = COL_FIRE,
 }
 
-/// Default Hudson Highlands semantic theme.
+/// Default native-neutral semantic theme with Hudson Highlands accents.
 pub fn theme() -> HighlandsTheme {
     HighlandsTheme {}
 }
@@ -78,12 +92,29 @@ pub fn ramp_sky() -> Vec<u32> {
 
 /// Canonical discrete surface ramp for chrome and panels.
 pub fn ramp_surface() -> Vec<u32> {
-    [COL_INK, COL_DARK, COL_DEEP, COL_RIDGE_DARK]
+    [COL_NATIVE_BG, COL_NATIVE_SURFACE, COL_NATIVE_ELEVATED, COL_NATIVE_SELECTED]
 }
 
 /// Canonical discrete crimson accent ramp.
 pub fn ramp_crimson() -> Vec<u32> {
     [COL_DEEP, COL_WINE, COL_CLAY, COL_CRIMSON, COL_FIRE, COL_RED]
+}
+
+/// Restrained accent ramp emerging out of native dark chrome into a Highlands crest and fading back.
+pub fn ramp_native_accent() -> Vec<u32> {
+    [
+        COL_NATIVE_BG,
+        COL_NATIVE_ELEVATED,
+        COL_RIDGE_DARK,
+        COL_WINE,
+        COL_CLAY,
+        COL_FIRE,
+        COL_CLAY,
+        COL_WINE,
+        COL_RIDGE_DARK,
+        COL_NATIVE_ELEVATED,
+        COL_NATIVE_BG,
+    ]
 }
 
 /// Canonical discrete water reflection ramp.

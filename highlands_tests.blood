@@ -37,21 +37,21 @@ test "highlands palette constants and semantic theme match canonical hex values"
     assert COL_IVORY == 0xfff3e8u32
 
     let t = theme()
-    assert t.bg_canvas == COL_INK
-    assert t.bg_surface == COL_DARK
-    assert t.bg_elevated == COL_DEEP
-    assert t.bg_selected == COL_WINE
-    assert t.border_subtle == COL_RIDGE_DARK
-    assert t.border_active == COL_CLAY
+    assert t.bg_canvas == COL_NATIVE_BG
+    assert t.bg_surface == COL_NATIVE_SURFACE
+    assert t.bg_elevated == COL_NATIVE_ELEVATED
+    assert t.bg_selected == COL_NATIVE_SELECTED
+    assert t.border_subtle == COL_NATIVE_BORDER
+    assert t.border_active == COL_NATIVE_BORDER_STRONG
     assert t.accent_primary == COL_FIRE
     assert t.accent_bright == COL_RED
     assert t.accent_soft == COL_ROSE
-    assert t.text_primary == COL_IVORY
-    assert t.text_secondary == COL_SNOW
-    assert t.text_muted == COL_PALE
-    assert t.status_ok == COL_WARM
-    assert t.status_warn == COL_SKY_HORIZON
-    assert t.status_err == COL_RED
+    assert t.text_primary == COL_NATIVE_TEXT
+    assert t.text_secondary == COL_NATIVE_TEXT_SEC
+    assert t.text_muted == COL_NATIVE_TEXT_MUTED
+    assert t.status_ok == COL_NATIVE_OK
+    assert t.status_warn == COL_NATIVE_WARN
+    assert t.status_err == COL_FIRE
 
     assert rgb_r(COL_FIRE) == 0xdcu8 && rgb_g(COL_FIRE) == 0x1fu8 && rgb_b(COL_FIRE) == 0x3au8
 }
@@ -83,7 +83,7 @@ test "bayer4 and bayer8 cover exact bijective threshold ranges and tile periodic
 }
 
 test "dither_color_4x4 and 8x8 always return exact stops deterministically" {
-    let ramps = [ramp_sky(), ramp_surface(), ramp_crimson(), ramp_water()]
+    let ramps = [ramp_sky(), ramp_surface(), ramp_crimson(), ramp_water(), ramp_native_accent()]
     for ramp in ramps {
         let view = ramp.view_of()
         for pos in 0u32..=32u32 {
