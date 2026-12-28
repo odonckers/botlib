@@ -31,41 +31,48 @@ pub const COL_PALE: u32 = 0xffac93u32
 pub const COL_SNOW: u32 = 0xffdad0u32
 pub const COL_IVORY: u32 = 0xfff3e8u32
 
-// Neutral native OS chrome tokens so UIs feel calm and native while reserving
-// Hudson Highlands crimson/wine strictly for intentional dither-gradient elements.
-pub const COL_NATIVE_BG: u32 = 0x111214u32
-pub const COL_NATIVE_SURFACE: u32 = 0x17181cu32
-pub const COL_NATIVE_ELEVATED: u32 = 0x1e2026u32
-pub const COL_NATIVE_SELECTED: u32 = 0x262932u32
-pub const COL_NATIVE_BORDER: u32 = 0x2b2e37u32
-pub const COL_NATIVE_BORDER_STRONG: u32 = 0x3e4350u32
-pub const COL_NATIVE_TEXT: u32 = 0xf2f3f5u32
-pub const COL_NATIVE_TEXT_SEC: u32 = 0xc5cad3u32
-pub const COL_NATIVE_TEXT_MUTED: u32 = 0x868d9cu32
-pub const COL_NATIVE_OK: u32 = 0x4cc38au32
-pub const COL_NATIVE_WARN: u32 = 0xe5a94cu32
+// OpenCode-aligned monochrome native surface & text tokens (zero red wash).
+// Panel cover-over and elevation dither gradients operate strictly within this
+// background tonal ladder rather than red.
+pub const COL_NATIVE_DEEP: u32 = 0x101010u32
+pub const COL_NATIVE_BG: u32 = 0x161616u32
+pub const COL_NATIVE_SURFACE: u32 = 0x1a1a1au32
+pub const COL_NATIVE_ELEVATED: u32 = 0x202020u32
+pub const COL_NATIVE_SELECTED: u32 = 0x282828u32
+pub const COL_NATIVE_HOVER: u32 = 0x2e2e2eu32
+pub const COL_NATIVE_BORDER: u32 = 0x242424u32
+pub const COL_NATIVE_BORDER_STRONG: u32 = 0x343434u32
+pub const COL_NATIVE_TEXT: u32 = 0xedededu32
+pub const COL_NATIVE_TEXT_SEC: u32 = 0xa0a0a0u32
+pub const COL_NATIVE_TEXT_MUTED: u32 = 0x707070u32
+pub const COL_NATIVE_INVERSE_BG: u32 = 0xedededu32
+pub const COL_NATIVE_INVERSE_FG: u32 = 0x141414u32
+pub const COL_NATIVE_OK: u32 = 0x6bd586u32
+pub const COL_NATIVE_WARN: u32 = 0xf2cf76u32
+pub const COL_NATIVE_ERR: u32 = 0xf17471u32
 
-/// Semantic color roles combining native neutral chrome with Hudson Highlands accents.
+/// Semantic color roles matching OpenCode's calm monochrome visual language.
 @derive(Copy, Eq)
 pub struct HighlandsTheme {
+    pub bg_deep: u32 = COL_NATIVE_DEEP,
     pub bg_canvas: u32 = COL_NATIVE_BG,
     pub bg_surface: u32 = COL_NATIVE_SURFACE,
     pub bg_elevated: u32 = COL_NATIVE_ELEVATED,
     pub bg_selected: u32 = COL_NATIVE_SELECTED,
     pub border_subtle: u32 = COL_NATIVE_BORDER,
     pub border_active: u32 = COL_NATIVE_BORDER_STRONG,
-    pub accent_primary: u32 = COL_FIRE,
-    pub accent_bright: u32 = COL_RED,
-    pub accent_soft: u32 = COL_ROSE,
+    pub accent_primary: u32 = COL_NATIVE_INVERSE_BG,
+    pub accent_bright: u32 = COL_NATIVE_TEXT,
+    pub accent_soft: u32 = COL_NATIVE_TEXT_SEC,
     pub text_primary: u32 = COL_NATIVE_TEXT,
     pub text_secondary: u32 = COL_NATIVE_TEXT_SEC,
     pub text_muted: u32 = COL_NATIVE_TEXT_MUTED,
     pub status_ok: u32 = COL_NATIVE_OK,
     pub status_warn: u32 = COL_NATIVE_WARN,
-    pub status_err: u32 = COL_FIRE,
+    pub status_err: u32 = COL_NATIVE_ERR,
 }
 
-/// Default native-neutral semantic theme with Hudson Highlands accents.
+/// Default OpenCode-aligned monochrome native theme.
 pub fn theme() -> HighlandsTheme {
     HighlandsTheme {}
 }
@@ -92,7 +99,7 @@ pub fn ramp_sky() -> Vec<u32> {
 
 /// Canonical discrete surface ramp for chrome and panels.
 pub fn ramp_surface() -> Vec<u32> {
-    [COL_NATIVE_BG, COL_NATIVE_SURFACE, COL_NATIVE_ELEVATED, COL_NATIVE_SELECTED]
+    [COL_NATIVE_DEEP, COL_NATIVE_BG, COL_NATIVE_SURFACE, COL_NATIVE_ELEVATED, COL_NATIVE_SELECTED]
 }
 
 /// Canonical discrete crimson accent ramp.
@@ -100,19 +107,42 @@ pub fn ramp_crimson() -> Vec<u32> {
     [COL_DEEP, COL_WINE, COL_CLAY, COL_CRIMSON, COL_FIRE, COL_RED]
 }
 
-/// Restrained accent ramp emerging out of native dark chrome into a Highlands crest and fading back.
+/// Background-toned vertical cover-over ramp (top header/panel fading down into scroll canvas).
+pub fn ramp_panel_cover_down() -> Vec<u32> {
+    [0x242424u32, 0x1e1e1eu32, 0x1a1a1au32, 0x181818u32, COL_NATIVE_BG]
+}
+
+/// Background-toned vertical cover-over ramp (scroll canvas fading into a docked bottom panel/composer).
+pub fn ramp_panel_cover_up() -> Vec<u32> {
+    [COL_NATIVE_BG, 0x181818u32, 0x1b1b1bu32, 0x202020u32, 0x262626u32]
+}
+
+/// Subtle monochrome surface elevation sheen for covering popovers, cards, and active panels.
+pub fn ramp_panel_sheen() -> Vec<u32> {
+    [0x2c2c2cu32, 0x262626u32, 0x212121u32, 0x1d1d1du32, COL_NATIVE_SURFACE]
+}
+
+/// Light-theme background cover-over ramp (for light terminal/UI modes).
+pub fn ramp_panel_cover_light() -> Vec<u32> {
+    [0xf7f7f7u32, 0xf2f2f2u32, 0xebebebu32, 0xe2e2e2u32, 0xd8d8d8u32]
+}
+
+/// Monochrome background-toned atmospheric ramp for empty-state Highlands silhouette artwork.
+pub fn ramp_monochrome_sky() -> Vec<u32> {
+    [0x121212u32, 0x171717u32, 0x1d1d1du32, 0x242424u32, 0x2e2e2eu32, 0x3b3b3bu32]
+}
+
+/// Subtle horizontal background-toned panel accent (no red wash).
 pub fn ramp_native_accent() -> Vec<u32> {
     [
         COL_NATIVE_BG,
+        COL_NATIVE_SURFACE,
         COL_NATIVE_ELEVATED,
-        COL_RIDGE_DARK,
-        COL_WINE,
-        COL_CLAY,
-        COL_FIRE,
-        COL_CLAY,
-        COL_WINE,
-        COL_RIDGE_DARK,
+        COL_NATIVE_SELECTED,
+        COL_NATIVE_HOVER,
+        COL_NATIVE_SELECTED,
         COL_NATIVE_ELEVATED,
+        COL_NATIVE_SURFACE,
         COL_NATIVE_BG,
     ]
 }
