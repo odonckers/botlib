@@ -1,11 +1,69 @@
 namespace botlib.client
 
+/// Newly paired device credentials returned in `ServerHello.paired`.
+@derive(std.Json) pub struct Paired {
+    pub device: str = "",
+    pub token: str = "",
+    pub proof: str = "",
+}
+
 /// One daemon-authenticated session scope. The route stays with the app.
 pub struct Host {
     pub server: str = "",
     pub role: str = "",
     pub log_id: str = "",
     pub heartbeat_ms: u64 = 0,
+    pub high_water: Option<u64> = .None,
+    pub paired: Option<Paired> = .None,
+}
+
+/// Memory priming outcome attached to a turn via `turn_primed`.
+@derive(std.Json) pub struct TurnPriming {
+    pub turn: str = "",
+    pub decision_id: str = "",
+    pub context_hash: str = "",
+    pub item_count: u64 = 0,
+    pub degraded: bool = false,
+    pub warning: str = "",
+}
+
+/// Running token counts reported for a turn via `usage_recorded`.
+@derive(std.Json) pub struct TurnUsage {
+    pub turn: str = "",
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    pub cache_read_tokens: u64 = 0,
+    pub cache_write_tokens: u64 = 0,
+}
+
+priv struct ThreadCheckpoint {
+    sequence: u64 = 0,
+    version: u64 = 0,
+    exists: bool = false,
+    title: str = "",
+    model: str = "",
+    permission_mode: str = "",
+    archived: bool = false,
+    contact: Contact = Contact {},
+    last_priming: Option<TurnPriming> = .None,
+    usage: TurnUsage = TurnUsage {},
+    items: Vec<Item> = [],
+    turns: Vec<Turn> = [],
+    pending: Vec<Pending> = [],
+    resolved: Vec<Resolved> = [],
+    decisions: Vec<Decision> = [],
+    tasks: Vec<Task> = [],
+    request_order: Map<str, u64> = Map.new(),
+}
+
+priv struct ShellCheckpoint {
+    sequence: u64 = 0,
+    projects: Vec<Project> = [],
+    bots: Vec<Bot> = [],
+    threads: Vec<Thread> = [],
+    tasks: Vec<Task> = [],
+    shell_decisions: Vec<ShellDecision> = [],
+    agent_decisions: Vec<ShellAgentDecision> = [],
 }
 
 /// The bot and optional task behind a standing or worker thread.
@@ -73,14 +131,30 @@ pub struct Client {
     pub bots: Vec<Bot> = [],
     pub projects: Vec<Project> = [],
     pub threads: Vec<Thread> = [],
+    pub shell_decisions: Vec<ShellDecision> = [],
+    pub agent_decisions: Vec<ShellAgentDecision> = [],
     pub output: Output = Output {},
     priv output_call: u64 = 0,
     pub task_read: TaskRead = TaskRead {},
     priv task_read_call: u64 = 0,
     pub turn_obs: TurnObservation = TurnObservation {},
     priv turn_obs_call: u64 = 0,
+    pub server_desc: ServerDescription = ServerDescription {},
+    pub contacts: ContactsRead = ContactsRead {},
+    pub handoff: HandoffResult = HandoffResult {},
+    pub peer_send_review: PeerSendReview = PeerSendReview {},
+    pub peer_sent: PeerSent = PeerSent {},
+    pub peer_task_review: PeerTaskReview = PeerTaskReview {},
+    pub peer_task_decision: PeerTaskDecision = PeerTaskDecision {},
+    pub peer_decision_status: PeerDecisionStatus = PeerDecisionStatus {},
+    pub pairing_code: PairingCodeRead = PairingCodeRead {},
+    pub devices: DevicesRead = DevicesRead {},
+    pub device_revoked: DeviceRevoked = DeviceRevoked {},
+    pub bot_settings: BotSettingsRead = BotSettingsRead {},
+    priv rpc_calls: Map<u64, str> = Map.new(),
     priv action_kind: str = "",
     priv catalog: bool = false,
+    priv shell_sub_mode: bool = false,
     priv binding: Host = Host {},
     priv project: str = "",
     pub target: Option<Target> = .None,
@@ -89,10 +163,16 @@ pub struct Client {
     pub host: Host = Host {},
     pub contact: Contact = Contact {},
     pub title: str = "",
+    pub model: str = "",
+    pub permission_mode: str = "",
+    pub archived: bool = false,
+    pub last_priming: Option<TurnPriming> = .None,
+    pub usage: TurnUsage = TurnUsage {},
     pub live: bool = false,
     pub exists: bool = false,
     pub epoch: u64 = 0,
     pub sequence: u64 = 0,
+    pub last_sequence: u64 = 0,
     pub version: u64 = 0,
     pub items: Vec<Item> = [],
     pub turns: Vec<Turn> = [],
@@ -101,6 +181,9 @@ pub struct Client {
     pub resolved: Vec<Resolved> = [],
     pub decisions: Vec<Decision> = [],
     priv request_order: Map<str, u64> = Map.new(),
+    priv thread_checkpoint: Option<ThreadCheckpoint> = .None,
+    priv shell_checkpoint: Option<ShellCheckpoint> = .None,
+    priv resume_pending: bool = false,
     pub inflight: str = "",
     pub unknown: str = "",
     pub result: str = "",
@@ -131,9 +214,54 @@ pub fn Client.lost(mut c: Client) {
         c.result = "outcome_unknown"
     }
     if !c.reader.complete() { c.error = "malformed" }
+    let saved_seq = if c.live && c.sequence > 0 { c.sequence } else { c.last_sequence }
+    let saved_thread: Option<ThreadCheckpoint> = if c.live && c.sequence > 0 && !c.catalog && c.target is .None {
+        .Some(ThreadCheckpoint {
+            sequence: c.sequence,
+            version: c.version,
+            exists: c.exists,
+            title: c.title.clone(),
+            model: c.model.clone(),
+            permission_mode: c.permission_mode.clone(),
+            archived: c.archived,
+            contact: c.contact.clone(),
+            last_priming: c.last_priming.clone(),
+            usage: c.usage.clone(),
+            items: c.items.clone(),
+            turns: c.turns.clone(),
+            pending: c.pending.clone(),
+            resolved: c.resolved.clone(),
+            decisions: c.decisions.clone(),
+            tasks: c.tasks.clone(),
+            request_order: c.request_order.clone(),
+        })
+    } else if !c.catalog && c.target is .None {
+        c.thread_checkpoint.clone()
+    } else {
+        .None
+    }
+    let saved_shell: Option<ShellCheckpoint> = if c.live && c.sequence > 0 && c.catalog && c.shell_sub_mode {
+        .Some(ShellCheckpoint {
+            sequence: c.sequence,
+            projects: c.projects.clone(),
+            bots: c.bots.clone(),
+            threads: c.threads.clone(),
+            tasks: c.tasks.clone(),
+            shell_decisions: c.shell_decisions.clone(),
+            agent_decisions: c.agent_decisions.clone(),
+        })
+    } else if c.catalog && c.shell_sub_mode {
+        c.shell_checkpoint.clone()
+    } else {
+        .None
+    }
     c = Client {
         thread: c.thread.clone(), target: c.target.clone(), epoch: c.epoch + 1,
-        project: c.project.clone(), binding: c.binding.clone(), route: c.route.clone(), catalog: c.catalog,
+        project: c.project.clone(), binding: c.binding.clone(), route: c.route.clone(),
+        catalog: c.catalog, shell_sub_mode: c.shell_sub_mode,
+        last_sequence: saved_seq,
+        thread_checkpoint: saved_thread,
+        shell_checkpoint: saved_shell,
         uncertain_host: c.uncertain_host.clone(),
         error: c.error.clone(), unknown: c.unknown.clone(), result: c.result.clone(),
     }

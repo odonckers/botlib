@@ -1,0 +1,356 @@
+namespace botlib.client
+
+/// Concurrent shell inventory + active thread projection over a single Wire v1 link.
+/// Subscription `shell_sub` streams global projects/bots/threads/tasks/decisions;
+/// `thread_sub` streams the active thread transcript and can switch threads without
+/// interrupting the shell subscription.
+pub struct WorkspaceClient {
+    pub route: str = "",
+    pub host: Host = Host {},
+    pub shell: Client = shell(""),
+    pub thread: Client = open(""),
+    pub active_thread: str = "",
+    pub closed: bool = true,
+    pub error: str = "",
+    pub epoch: u64 = 0,
+    pub received: u64 = 0,
+    priv binding: Host = Host {},
+    priv reader: botlib.Reader = botlib.Reader.new(),
+    priv call: u64 = 0,
+    priv next_sub: u64 = 0,
+    priv shell_sub: u64 = 0,
+    priv shell_sub_call: u64 = 0,
+    priv thread_sub: u64 = 0,
+    priv thread_sub_call: u64 = 0,
+}
+
+/// Create a concurrent workspace client for `route`, optionally opening an initial `thread`.
+pub fn workspace(route: str, initial_thread: str) -> WorkspaceClient {
+    let sh = shell(route)
+    let th = open(initial_thread)
+    WorkspaceClient {
+        route: route.clone(),
+        shell: sh,
+        thread: th,
+        active_thread: initial_thread.clone(),
+    }
+}
+
+/// Drop live authority on both shell and active thread while preserving cursor checkpoints.
+pub fn WorkspaceClient.lost(mut w: WorkspaceClient) {
+    if !w.reader.complete() { w.error = "malformed" }
+    w.shell.lost()
+    w.thread.lost()
+    w.closed = true
+    w.shell_sub = 0
+    w.shell_sub_call = 0
+    w.thread_sub = 0
+    w.thread_sub_call = 0
+    w.call = 0
+    w.next_sub = 0
+    w.reader = botlib.Reader.new()
+    w.epoch += 1
+}
+
+/// Begin a fresh connection for this workspace client.
+pub fn WorkspaceClient.start(mut w: WorkspaceClient) -> std.bytes.Bytes {
+    w.lost()
+    w.closed = false
+    w.error = ""
+    w.shell.closed = false
+    w.shell.error = ""
+    w.thread.closed = false
+    w.thread.error = ""
+    botlib.hello()
+}
+
+priv fn ws_fail(mut w: WorkspaceClient, code: str) {
+    w.shell.last_sequence = 0
+    w.shell.shell_checkpoint = .None
+    w.thread.last_sequence = 0
+    w.thread.thread_checkpoint = .None
+    w.lost()
+    w.error = code.clone()
+}
+
+priv fn ws_subscribe_shell(mut w: WorkspaceClient, mut out: std.bytes.Bytes, after: Option<u64>) {
+    w.call += 1
+    w.next_sub += 1
+    w.shell_sub = w.next_sub
+    w.shell_sub_call = w.call
+    w.shell.sub = w.shell_sub
+    w.shell.subscribe_call = w.call
+    w.shell.live = false
+    w.shell.resume_pending = after is .Some(_)
+    let wire = botlib.attach_after(w.call, w.shell_sub, .Shell, after)
+    out.push_bytes(wire.view_of())
+}
+
+priv fn ws_subscribe_thread(mut w: WorkspaceClient, mut out: std.bytes.Bytes, detach_old: bool, after: Option<u64>) {
+    if detach_old && w.thread_sub > 0 {
+        w.call += 1
+        let stop = botlib.detach(w.call, w.thread_sub)
+        out.push_bytes(stop.view_of())
+    }
+    w.thread.output = Output {}
+    w.thread.output_call = 0
+    w.thread.live = false
+    w.thread.pending.clear()
+    w.thread.resolved.clear()
+    w.thread.decisions.clear()
+    w.thread.request_order.clear()
+    w.thread.streaming.clear()
+    w.thread.spent = 0
+    if w.active_thread.is_empty() {
+        w.thread_sub = 0
+        w.thread_sub_call = 0
+        return
+    }
+    w.call += 1
+    w.next_sub += 1
+    w.thread_sub = w.next_sub
+    w.thread_sub_call = w.call
+    w.thread.sub = w.thread_sub
+    w.thread.subscribe_call = w.call
+    let use_after: Option<u64> = if detach_old { .None } else { after }
+    w.thread.resume_pending = use_after is .Some(_)
+    if use_after is .None {
+        w.thread.thread_checkpoint = .None
+    }
+    let wire = botlib.attach_after(w.call, w.thread_sub, .Thread { thread: w.active_thread.clone() }, use_after)
+    out.push_bytes(wire.view_of())
+}
+
+/// Switch the active thread projection without disturbing the live shell subscription.
+pub fn WorkspaceClient.select_thread(mut w: WorkspaceClient, thread_id: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if w.closed || w.shell_sub == 0 { return out }
+    let had_sub = w.thread_sub > 0
+    w.active_thread = thread_id.clone()
+    w.thread = open(thread_id)
+    w.thread.host = w.host.clone()
+    w.thread.binding = w.binding.clone()
+    w.thread.closed = false
+    ws_subscribe_thread(mut w, mut out, had_sub, .None)
+    w.epoch += 1
+    out
+}
+
+/// True when the shell inventory subscription is live.
+pub fn WorkspaceClient.shell_live(w: WorkspaceClient) -> bool {
+    !w.closed && w.shell.live
+}
+
+/// True when the active thread subscription is live.
+pub fn WorkspaceClient.thread_live(w: WorkspaceClient) -> bool {
+    !w.closed && !w.active_thread.is_empty() && w.thread.live
+}
+
+priv fn ws_apply_hello(mut w: WorkspaceClient, v: std.json.Value, mut out: std.bytes.Bytes) {
+    let hw_field = botlib.field(v, "high_water")
+    let high_water: Option<u64> = if hw_field.is_null() {
+        .None
+    } else {
+        let .Some(hw) = hw_field.as_u64() else { ws_fail(mut w, "malformed"); return }
+        .Some(hw)
+    }
+    let paired_field = botlib.field(v, "paired")
+    let paired: Option<Paired> = if paired_field.is_null() {
+        .None
+    } else if paired_field.is_object() {
+        let d = botlib.text(paired_field, "device")
+        let t = botlib.text(paired_field, "token")
+        let p = botlib.text(paired_field, "proof")
+        if d.is_empty() || t.is_empty() || p.is_empty() { ws_fail(mut w, "malformed"); return }
+        .Some(Paired { device: d, token: t, proof: p })
+    } else {
+        ws_fail(mut w, "malformed")
+        return
+    }
+    let host = Host {
+        server: botlib.text(v, "server"),
+        log_id: botlib.text(v, "log_id"),
+        role: botlib.text(v, "role"),
+        heartbeat_ms: num(v, "heartbeat_ms"),
+        high_water: high_water,
+        paired: paired,
+    }
+    if num(v, "protocol") != 1 || host.heartbeat_ms == 0
+        || host.server.is_empty() || host.log_id.is_empty() || host.role.is_empty() {
+        ws_fail(mut w, "malformed")
+        return
+    }
+    if !w.binding.server.is_empty()
+        && (host.server != w.binding.server || host.log_id != w.binding.log_id || host.role != w.binding.role) {
+        ws_fail(mut w, "identity_changed")
+        return
+    }
+    let same_log = !w.binding.log_id.is_empty() && w.binding.log_id == host.log_id
+    let shell_after: Option<u64> = match host.high_water {
+        .Some(hw) => if same_log && w.shell.last_sequence > 0 && w.shell.last_sequence <= hw && w.shell.shell_checkpoint is .Some(_) {
+            .Some(w.shell.last_sequence)
+        } else { .None },
+        .None => .None,
+    }
+    let thread_after: Option<u64> = match host.high_water {
+        .Some(hw) => if same_log && !w.active_thread.is_empty() && w.thread.last_sequence > 0
+            && w.thread.last_sequence <= hw && w.thread.thread_checkpoint is .Some(_) {
+            .Some(w.thread.last_sequence)
+        } else { .None },
+        .None => .None,
+    }
+    if shell_after is .None { w.shell.last_sequence = 0; w.shell.shell_checkpoint = .None }
+    if thread_after is .None { w.thread.last_sequence = 0; w.thread.thread_checkpoint = .None }
+    w.host = host
+    if w.binding.server.is_empty() { w.binding = w.host.clone() }
+    w.shell.host = w.host.clone()
+    w.shell.binding = w.binding.clone()
+    w.thread.host = w.host.clone()
+    w.thread.binding = w.binding.clone()
+    ws_subscribe_shell(mut w, mut out, shell_after)
+    if !w.active_thread.is_empty() {
+        ws_subscribe_thread(mut w, mut out, false, thread_after)
+    }
+}
+
+priv fn ws_apply(mut w: WorkspaceClient, f: botlib.Frame, mut out: std.bytes.Bytes) {
+    let kind = f.server_kind()
+    if kind == .Malformed {
+        ws_fail(mut w, "malformed")
+        return
+    }
+    let v = f.value
+    if kind == .Error {
+        let id = num(v, "id")
+        let code = botlib.text(v, "code")
+        if code == "unavailable" || code == "unauthenticated" || code.is_empty()
+            || id == 0 || id == w.shell_sub_call || id == w.thread_sub_call {
+            ws_fail(mut w, if code.is_empty() { "malformed" } else { code })
+        }
+        return
+    }
+    if w.shell_sub == 0 {
+        if kind != .Hello {
+            ws_fail(mut w, "malformed")
+            return
+        }
+        ws_apply_hello(mut w, v, mut out)
+        return
+    }
+    if kind == .Response {
+        let id = num(v, "id")
+        let body = botlib.field(v, "body")
+        if botlib.text(body, "kind") == "subscribed" {
+            let resumed = botlib.field(body, "resumed").as_bool() ?? false
+            if id == w.shell_sub_call {
+                if resumed && w.shell.resume_pending {
+                    if !restore_shell_checkpoint(mut w.shell) { ws_fail(mut w, "malformed"); return }
+                    w.epoch += 1
+                } else {
+                    w.shell.resume_pending = false
+                    w.shell.shell_checkpoint = .None
+                }
+            } else if id == w.thread_sub_call {
+                if resumed && w.thread.resume_pending {
+                    if !restore_thread_checkpoint(mut w.thread) { ws_fail(mut w, "malformed"); return }
+                    w.epoch += 1
+                } else {
+                    w.thread.resume_pending = false
+                    w.thread.thread_checkpoint = .None
+                }
+            }
+        }
+        return
+    }
+    if kind == .Heartbeat || kind == .Notification { return }
+    let sub = num(v, "subscription")
+    if kind == .Hello || sub == 0 {
+        ws_fail(mut w, "malformed")
+        return
+    }
+    if sub == w.shell_sub {
+        if kind == .Resync {
+            w.shell.last_sequence = 0
+            w.shell.sequence = 0
+            w.shell.shell_checkpoint = .None
+            w.shell.projects.clear()
+            w.shell.bots.clear()
+            w.shell.threads.clear()
+            w.shell.tasks.clear()
+            w.shell.shell_decisions.clear()
+            w.shell.agent_decisions.clear()
+            ws_subscribe_shell(mut w, mut out, .None)
+            w.epoch += 1
+            return
+        }
+        catalog_frame(mut w.shell, f, mut out)
+        if w.shell.closed {
+            ws_fail(mut w, w.shell.error.clone())
+        } else {
+            w.epoch += 1
+        }
+        return
+    }
+    if sub == w.thread_sub && !w.active_thread.is_empty() {
+        let body = botlib.field(v, "body")
+        let seq = num(v, "sequence")
+        if kind == .Snapshot {
+            w.thread.resume_pending = false
+            w.thread.thread_checkpoint = .None
+            if w.thread.live || botlib.text(body, "kind") != "thread" || !restore(mut w.thread, botlib.field(body, "stream")) {
+                ws_fail(mut w, "malformed")
+                return
+            }
+            w.thread.sequence = seq
+            if seq > 0 { w.thread.last_sequence = seq }
+            w.thread.live = true
+            w.thread.epoch += 1
+            w.epoch += 1
+        } else if kind == .Resync {
+            w.thread.last_sequence = 0
+            w.thread.sequence = 0
+            w.thread.thread_checkpoint = .None
+            ws_subscribe_thread(mut w, mut out, false, .None)
+            w.epoch += 1
+        } else if kind == .Event {
+            if w.thread.live && seq > 0 && seq <= w.thread.sequence { return }
+            let version = num(body, "version")
+            if !w.thread.live || seq == 0 || num(v, "previous") != w.thread.sequence
+                || botlib.text(body, "kind") != "thread" || version <= w.thread.version
+                || version - w.thread.version != 1 || !fold(mut w.thread, botlib.field(body, "event")) {
+                w.thread.last_sequence = 0
+                w.thread.thread_checkpoint = .None
+                ws_subscribe_thread(mut w, mut out, true, .None)
+                w.epoch += 1
+                return
+            }
+            w.thread.sequence = seq
+            w.thread.last_sequence = seq
+            w.thread.version = version
+            w.thread.epoch += 1
+            w.epoch += 1
+        } else if kind == .Delta {
+            if w.thread.live && w.thread.exists { delta(mut w.thread, botlib.field(v, "delta")) }
+            w.thread.spent += 1
+            if w.thread.spent == 128 {
+                let grant = botlib.replenish(w.thread_sub, w.thread.spent)
+                out.push_bytes(grant.view_of())
+                w.thread.spent = 0
+            }
+        }
+    }
+}
+
+/// Feed wire bytes into the workspace client and write returned bytes in order.
+pub fn WorkspaceClient.feed(mut w: WorkspaceClient, chunk: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if w.closed { return out }
+    let frames = w.reader.read(chunk)
+    w.received += frames.len()
+    for f in frames {
+        if !w.closed { ws_apply(mut w, f, mut out) }
+    }
+    if w.reader.failed { ws_fail(mut w, "malformed") }
+    if w.closed { out.clear() }
+    out
+}

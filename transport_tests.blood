@@ -137,3 +137,47 @@ test "remote session accepts operator or observer and enforces identity binding"
     moved.log_id = "log2"
     assert !accepts_remote(op, moved)
 }
+
+test "resolve_tcp_host maps localhost to 127.0.0.1 and preserves literals" {
+    assert resolve_tcp_host("localhost") == "127.0.0.1"
+    assert resolve_tcp_host("LOCALHOST") == "127.0.0.1"
+    assert resolve_tcp_host("10.0.0.5") == "10.0.0.5"
+    assert resolve_tcp_host("::1") == "::1"
+}
+
+test "tcp_hello_bytes selects pairing proof, peer token, device token, or base hello" {
+    let base = botlib.hello()
+    let plain = decode_single(tcp_hello_bytes(TcpEndpoint { host: "127.0.0.1", port: 4141 }, move base))
+    assert plain.kind == "hello" && botlib.field(plain.value, "token") is .Null && botlib.field(plain.value, "pair") is .Null
+
+    let tok_ep = TcpEndpoint { host: "127.0.0.1", port: 4141, token: "bdt_abc" }
+    let tok_f = decode_single(tcp_hello_bytes(tok_ep, botlib.hello()))
+    assert botlib.text(tok_f.value, "token") == "bdt_abc" && botlib.field(tok_f.value, "peer_host") is .Null
+
+    let peer_ep = TcpEndpoint { host: "10.0.0.5", port: 4141, peer_host: "workstation", token: "peer-secret" }
+    let peer_f = decode_single(tcp_hello_bytes(peer_ep, botlib.hello()))
+    assert botlib.text(peer_f.value, "peer_host") == "workstation" && botlib.text(peer_f.value, "token") == "peer-secret"
+
+    let pair_ep = TcpEndpoint { host: "10.0.0.5", port: 4141, pair_proof: "proof-hex", pair_device_name: "macbook" }
+    let pair_f = decode_single(tcp_hello_bytes(pair_ep, botlib.hello()))
+    assert botlib.text(botlib.field(pair_f.value, "pair"), "proof") == "proof-hex"
+    assert botlib.text(botlib.field(pair_f.value, "pair"), "name") == "macbook"
+}
+
+test "HostSession enforces transport-specific role policy and identity binding" {
+    let op = botlib.client.Host { server: "ws", log_id: "log1", role: "operator", heartbeat_ms: 100 }
+    let obs = botlib.client.Host { server: "ws", log_id: "log1", role: "observer", heartbeat_ms: 100 }
+    let unix_ep = Endpoint.Unix { path: "/tmp/botd.sock" }
+    let tcp_ep = Endpoint.Tcp { target: TcpEndpoint { host: "localhost", port: 4141 } }
+    let bridge_ep = Endpoint.Bridge { program: "ssh", args: ["nas"] }
+
+    assert accepts_host(unix_ep, botlib.client.Host {}, op)
+    assert !accepts_host(unix_ep, botlib.client.Host {}, obs)
+    assert accepts_host(tcp_ep, botlib.client.Host {}, op)
+    assert accepts_host(tcp_ep, botlib.client.Host {}, obs)
+    assert accepts_host(bridge_ep, botlib.client.Host {}, obs)
+
+    let changed = op.clone()
+    changed.log_id = "other"
+    assert !accepts_host(tcp_ep, op, changed)
+}

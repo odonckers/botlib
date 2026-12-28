@@ -57,6 +57,32 @@ pub struct TcpEndpoint {
     pub server_name: str = "",
     pub pin_sha256: str = "",
     pub token: str = "",
+    pub pair_proof: str = "",
+    pub pair_device_name: str = "",
+    pub peer_host: str = "",
+}
+
+/// Normalize `"localhost"` to `"127.0.0.1"` for literal IP TCP connections.
+pub fn resolve_tcp_host(host: str) -> str {
+    if host == "localhost" || host == "LOCALHOST" {
+        return "127.0.0.1"
+    }
+    host.clone()
+}
+
+/// Choose the Wire v1 ClientHello frame for a TCP endpoint (pairing proof, peer token,
+/// device token, or uncredentialed fallback).
+pub fn tcp_hello_bytes(target: TcpEndpoint, move fallback: std.bytes.Bytes) -> std.bytes.Bytes {
+    if !target.pair_proof.is_empty() {
+        return botlib.hello_with_pairing_code(target.pair_proof, target.pair_device_name)
+    }
+    if !target.peer_host.is_empty() && !target.token.is_empty() {
+        return botlib.hello_with_peer(target.peer_host, target.token)
+    }
+    if !target.token.is_empty() {
+        return botlib.hello_with_token(target.token)
+    }
+    fallback
 }
 
 /// Explicit daemon transport endpoint. No fallback between variants.
@@ -160,11 +186,13 @@ pub linear struct TcpLink {
     priv failed: bool = false,
 }
 
-/// Open a nonblocking TCP connection to a parsed IP literal with bounded connect timeout.
+/// Open a nonblocking TCP connection to a parsed IP literal (or `localhost` -> `127.0.0.1`)
+/// with bounded connect timeout.
 pub fn TcpLink.open(target: TcpEndpoint, timeout_ms: u64) -> Option<TcpLink> needs { std.os.Libc } {
     if target.host.is_empty() || target.port == 0 { return .None }
     if !target.pin_sha256.is_empty() && !valid_pin(target.pin_sha256) { return .None }
-    let .Ok(ip) = try std.sys.IpAddr.parse(target.host) else { return .None }
+    let resolved = resolve_tcp_host(target.host)
+    let .Ok(ip) = try std.sys.IpAddr.parse(resolved) else { return .None }
     let addr = std.sys.SocketAddr.from_ip(ip, target.port)
     let .Ok(fd) = try std.os.tcp_connect_addr(addr, .Some(timespec(timeout_ms))) else { return .None }
     let nb = try std.os.set_nonblocking(fd)
@@ -413,11 +441,7 @@ pub fn RemoteSession.connect(mut s: RemoteSession) -> bool needs { std.os.Libc, 
             let .Some(link) = TcpLink.open(target, 5000) else { return false }
             release_remote(std.mem.replace(mut s.link, .Some(.Tcp(move link))))
             let base = s.client.start()
-            hello = if !target.token.is_empty() {
-                botlib.hello_with_token(target.token)
-            } else {
-                move base
-            }
+            hello = tcp_hello_bytes(target, move base)
         },
         .Bridge { program, args } => {
             let .Some(link) = BridgeLink.open(program, args) else { return false }
@@ -470,6 +494,214 @@ pub fn RemoteSession.poll(mut s: RemoteSession, timeout_ms: u64) -> botlib.local
                 if s.bound.server.is_empty() { s.bound = s.client.host.clone() }
             }
             if !out.is_empty() && !transmit_remote(mut s, out.view_of(), 1000) { return .Closed }
+            .Progress
+        },
+        .Eof | .Error => { s.disconnect(); .Closed },
+    }
+}
+
+priv linear enum HostLink {
+    Unix(botlib.local.Link),
+    Tcp(TcpLink),
+    Bridge(BridgeLink),
+}
+
+/// Unified Wire v1 session over Unix socket, TCP/TLS, or stdio bridge subprocess.
+/// Exposes one connect/poll/write/heartbeat/disconnect/close API with pairing support,
+/// identity binding, and single-write protection.
+pub linear struct HostSession {
+    pub client: botlib.client.Client,
+    priv endpoint: Endpoint,
+    priv link: Option<HostLink> = .None,
+    priv bound: botlib.client.Host = botlib.client.Host {},
+    priv written: u64 = 0,
+    priv sent: u64 = 0,
+    priv heard: u64 = 0,
+}
+
+/// Create a disconnected unified session for any Endpoint variant (Unix, Tcp, or Bridge).
+pub fn host_session(move endpoint: Endpoint, move client: botlib.client.Client) -> HostSession {
+    HostSession { endpoint: move endpoint, client: move client }
+}
+
+priv fn release_host(move current: Option<HostLink>) needs { std.os.Libc, std.sys.Process } {
+    if move current is .Some(link) {
+        match move link {
+            .Unix(u) => botlib.local.Link.close(move u),
+            .Tcp(t) => TcpLink.close(move t),
+            .Bridge(b) => BridgeLink.close(move b),
+        }
+    }
+}
+
+/// True when the session currently holds an open underlying link.
+pub fn HostSession.is_connected(s: HostSession) -> bool {
+    s.link is .Some(_) && !s.client.closed
+}
+
+/// Drop the current link and invalidate live client authority while retaining identity binding.
+pub fn HostSession.disconnect(mut s: HostSession) needs { std.os.Libc, std.sys.Process } {
+    release_host(std.mem.replace(mut s.link, .None))
+    s.written = 0
+    if !s.client.closed { s.client.lost() }
+}
+
+/// Release the underlying socket descriptor or bridge subprocess.
+pub fn HostSession.close(move s: HostSession) needs { std.os.Libc, std.sys.Process } {
+    let HostSession { link, .. } = move s
+    release_host(move link)
+}
+
+priv fn transmit_host(mut s: HostSession, bytes: [u8], timeout_ms: u64) -> bool needs { std.os.Libc, std.sys.Process } {
+    if std.mem.replace(mut s.link, .None) is .Some(link) {
+        let ok = false
+        match move link {
+            .Unix(u) => {
+                ok = u.write(bytes, timeout_ms)
+                if ok {
+                    release_host(std.mem.replace(mut s.link, .Some(.Unix(move u))))
+                } else {
+                    botlib.local.Link.close(move u)
+                }
+            },
+            .Tcp(t) => {
+                ok = t.write(bytes, timeout_ms)
+                if ok {
+                    release_host(std.mem.replace(mut s.link, .Some(.Tcp(move t))))
+                } else {
+                    TcpLink.close(move t)
+                }
+            },
+            .Bridge(b) => {
+                ok = b.write(bytes, timeout_ms)
+                if ok {
+                    release_host(std.mem.replace(mut s.link, .Some(.Bridge(move b))))
+                } else {
+                    BridgeLink.close(move b)
+                }
+            },
+        }
+        if ok {
+            s.sent = std.perf.now_ns()
+            return true
+        }
+    }
+    s.disconnect()
+    false
+}
+
+priv fn receive_host(mut s: HostSession, timeout_ms: u64) -> botlib.local.Read needs { std.os.Libc, std.sys.Process } {
+    if std.mem.replace(mut s.link, .None) is .Some(link) {
+        let result: botlib.local.Read = .Error
+        match move link {
+            .Unix(u) => {
+                result = u.read(timeout_ms)
+                release_host(std.mem.replace(mut s.link, .Some(.Unix(move u))))
+            },
+            .Tcp(t) => {
+                result = t.read(timeout_ms)
+                release_host(std.mem.replace(mut s.link, .Some(.Tcp(move t))))
+            },
+            .Bridge(b) => {
+                result = b.read(timeout_ms)
+                release_host(std.mem.replace(mut s.link, .Some(.Bridge(move b))))
+            },
+        }
+        return result
+    }
+    .Error
+}
+
+priv fn accepts_host(endpoint: Endpoint, bound: botlib.client.Host, host: botlib.client.Host) -> bool {
+    let role_ok = match endpoint {
+        .Unix { .. } => host.role == "operator",
+        .Tcp { .. } | .Bridge { .. } => host.role == "operator" || host.role == "observer",
+    }
+    role_ok && host.heartbeat_ms > 0 &&
+        (bound.server.is_empty() || (bound.server == host.server && bound.log_id == host.log_id && bound.role == host.role))
+}
+
+/// Connect to the configured Unix, TCP, or Bridge endpoint and send the initial ClientHello.
+pub fn HostSession.connect(mut s: HostSession) -> bool needs { std.os.Libc, std.sys.Process } {
+    s.disconnect()
+    let hello = std.bytes.Bytes.new()
+    match s.endpoint {
+        .Unix { path } => {
+            let .Some(link) = botlib.local.open(path) else { return false }
+            release_host(std.mem.replace(mut s.link, .Some(.Unix(move link))))
+            hello = s.client.start()
+        },
+        .Tcp { target } => {
+            let .Some(link) = TcpLink.open(target, 5000) else { return false }
+            release_host(std.mem.replace(mut s.link, .Some(.Tcp(move link))))
+            let base = s.client.start()
+            hello = tcp_hello_bytes(target, move base)
+        },
+        .Bridge { program, args } => {
+            let .Some(link) = BridgeLink.open(program, args) else { return false }
+            release_host(std.mem.replace(mut s.link, .Some(.Bridge(move link))))
+            hello = s.client.start()
+        },
+    }
+    if hello.is_empty() {
+        s.disconnect()
+        return false
+    }
+    s.heard = std.perf.now_ns()
+    transmit_host(mut s, hello.view_of(), 1000)
+}
+
+/// Submit nonempty output from this session's client exactly once.
+pub fn HostSession.write(mut s: HostSession, bytes: [u8], timeout_ms: u64) -> bool needs { std.os.Libc, std.sys.Process } {
+    if bytes.is_empty() || !s.client.live { return false }
+    if s.client.request_id() <= s.written { return false }
+    s.written = s.client.request_id()
+    transmit_host(mut s, bytes, timeout_ms)
+}
+
+/// Send an explicit Wire v1 heartbeat frame on an open session.
+pub fn HostSession.heartbeat(mut s: HostSession, timeout_ms: u64) -> bool needs { std.os.Libc, std.sys.Process } {
+    if s.client.closed || s.link is .None { return false }
+    transmit_host(mut s, botlib.heartbeat().view_of(), timeout_ms)
+}
+
+/// Poll for input, automatic heartbeat, or silence timeout across any transport variant.
+pub fn HostSession.poll(mut s: HostSession, timeout_ms: u64) -> botlib.local.Poll needs { std.os.Libc, std.sys.Process } {
+    if s.client.closed { s.disconnect(); return .Closed }
+    let now = std.perf.now_ns()
+    let beat = s.client.host.heartbeat_ms
+    let quiet = remaining_ms(s.heard, now, if beat == 0 { 5000 } else { 3 * std.num.min(beat, std.u64.MAX / 3) })
+    if quiet == 0 {
+        s.disconnect()
+        s.client.error = "timeout"
+        return .Closed
+    }
+    let wait_ms = std.num.min(timeout_ms, quiet)
+    if beat > 0 {
+        let due = remaining_ms(s.sent, now, beat)
+        if due == 0 {
+            if !transmit_host(mut s, botlib.heartbeat().view_of(), 1000) { return .Closed }
+            wait_ms = 0
+        }
+        wait_ms = std.num.min(wait_ms, due)
+    }
+    match receive_host(mut s, wait_ms) {
+        .Timeout => .Idle,
+        .Data(bytes) => {
+            let before = s.client.received
+            let out = s.client.feed(bytes.view_of())
+            if !out.is_empty() { s.written = s.client.request_id() }
+            if s.client.closed { s.disconnect(); return .Closed }
+            if s.client.received != before {
+                s.heard = std.perf.now_ns()
+                if !accepts_host(s.endpoint, s.bound, s.client.host) {
+                    s.disconnect()
+                    s.client.error = "identity_changed"
+                    return .Closed
+                }
+                if s.bound.server.is_empty() { s.bound = s.client.host.clone() }
+            }
+            if !out.is_empty() && !transmit_host(mut s, out.view_of(), 1000) { return .Closed }
             .Progress
         },
         .Eof | .Error => { s.disconnect(); .Closed },

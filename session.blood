@@ -1,6 +1,6 @@
 namespace botlib.client
 
-priv fn subscribe(mut c: Client, mut out: std.bytes.Bytes, detach: bool) {
+priv fn subscribe_with_after(mut c: Client, mut out: std.bytes.Bytes, detach: bool, after: Option<u64>) {
     if detach {
         c.call += 1
         let stop = botlib.detach(c.call, c.sub)
@@ -12,6 +12,7 @@ priv fn subscribe(mut c: Client, mut out: std.bytes.Bytes, detach: bool) {
     c.task_read_call = 0
     c.turn_obs = TurnObservation {}
     c.turn_obs_call = 0
+    c.rpc_calls.clear()
     c.live = false
     c.pending.clear()
     c.resolved.clear()
@@ -24,11 +25,73 @@ priv fn subscribe(mut c: Client, mut out: std.bytes.Bytes, detach: bool) {
     c.sub += 1
     c.spent = 0
     c.subscribe_call = c.call
-    let start = botlib.attach(c.call, c.sub, c.thread)
+    let use_after: Option<u64> = if detach { .None } else { after }
+    if use_after is .None {
+        c.resume_pending = false
+        c.thread_checkpoint = .None
+    } else {
+        c.resume_pending = true
+    }
+    let start = botlib.attach_after(c.call, c.sub, .Thread { thread: c.thread.clone() }, use_after)
     out.push_bytes(start.view_of())
 }
 
+priv fn subscribe(mut c: Client, mut out: std.bytes.Bytes, detach: bool) {
+    c.last_sequence = 0
+    c.thread_checkpoint = .None
+    subscribe_with_after(mut c, mut out, detach, .None)
+}
+
+priv fn restore_thread_checkpoint(mut c: Client) -> bool {
+    let .Some(cp) = c.thread_checkpoint.clone() else { return false }
+    c.sequence = cp.sequence
+    c.last_sequence = cp.sequence
+    c.version = cp.version
+    c.exists = cp.exists
+    c.title = cp.title
+    c.model = cp.model
+    c.permission_mode = cp.permission_mode
+    c.archived = cp.archived
+    c.contact = cp.contact
+    c.last_priming = cp.last_priming
+    c.usage = cp.usage
+    c.items = cp.items
+    c.turns = cp.turns
+    c.pending = cp.pending
+    c.resolved = cp.resolved
+    c.decisions = cp.decisions
+    c.tasks = cp.tasks
+    c.request_order = cp.request_order
+    c.streaming.clear()
+    c.thread_checkpoint = .None
+    c.resume_pending = false
+    c.live = true
+    c.epoch += 1
+    true
+}
+
+priv fn restore_shell_checkpoint(mut c: Client) -> bool {
+    let .Some(cp) = c.shell_checkpoint.clone() else { return false }
+    c.sequence = cp.sequence
+    c.last_sequence = cp.sequence
+    c.projects = cp.projects
+    c.bots = cp.bots
+    c.threads = cp.threads
+    c.tasks = cp.tasks
+    c.shell_decisions = cp.shell_decisions
+    c.agent_decisions = cp.agent_decisions
+    c.shell_checkpoint = .None
+    c.resume_pending = false
+    c.live = true
+    c.epoch += 1
+    true
+}
+
 priv fn failure(mut c: Client, code: str) {
+    c.last_sequence = 0
+    c.thread_checkpoint = .None
+    c.shell_checkpoint = .None
+    c.resume_pending = false
     c.lost()
     c.error = code.clone()
 }
@@ -45,6 +108,20 @@ priv fn reply(mut c: Client, mut out: std.bytes.Bytes, v: std.json.Value, failed
         failure(mut c, code)
         return
     }
+    if id != 0 && id == c.subscribe_call && !failed && botlib.text(body, "kind") == "subscribed" {
+        let resumed = botlib.field(body, "resumed").as_bool() ?? false
+        if resumed && c.resume_pending {
+            let ok = if c.catalog { restore_shell_checkpoint(mut c) } else { restore_thread_checkpoint(mut c) }
+            if !ok {
+                failure(mut c, "malformed")
+            }
+        } else {
+            c.resume_pending = false
+            c.thread_checkpoint = .None
+            c.shell_checkpoint = .None
+        }
+        return
+    }
     if id != 0 && id == c.output_call {
         output_reply(mut c, body, if failed { code.clone() } else { "" })
         return
@@ -57,6 +134,14 @@ priv fn reply(mut c: Client, mut out: std.bytes.Bytes, v: std.json.Value, failed
         turn_obs_reply(mut c, body, if failed { code.clone() } else { "" })
         return
     }
+    if id != 0 {
+        let rpc_kind = c.rpc_calls.get(id) ?? ""
+        if !rpc_kind.is_empty() {
+            let _ = c.rpc_calls.remove(id)
+            rpc_reply(mut c, rpc_kind, body, if failed { code.clone() } else { "" })
+            return
+        }
+    }
     if id == c.action_call && !c.inflight.is_empty() {
         let kind = botlib.text(body, "kind")
         let result = botlib.text(body, "result")
@@ -64,12 +149,50 @@ priv fn reply(mut c: Client, mut out: std.bytes.Bytes, v: std.json.Value, failed
             c.error = code.clone()
             c.result = "error"
             c.answered = ""
+            if c.action_kind == "handoff_task" {
+                c.handoff.state = "error"
+                c.handoff.error = code.clone()
+            }
         } else if c.action_kind == "submit_task" {
             if kind != "task_submitted" || botlib.text(body, "task").is_empty() || botlib.text(body, "bot").is_empty() {
                 failure(mut c, "malformed")
                 return
             }
             c.result = "task_submitted"
+        } else if c.action_kind == "handoff_task" {
+            if kind == "task_handed_off" || kind == "task_submitted" {
+                let task_id = botlib.text(body, "task")
+                if task_id.is_empty() {
+                    failure(mut c, "malformed")
+                    return
+                }
+                c.handoff.state = "ready"
+                c.handoff.task = task_id
+                if !botlib.text(body, "from_bot").is_empty() { c.handoff.from_bot = botlib.text(body, "from_bot") }
+                if !botlib.text(body, "from_host").is_empty() { c.handoff.from_host = botlib.text(body, "from_host") }
+                if !botlib.text(body, "to_bot").is_empty() { c.handoff.to_bot = botlib.text(body, "to_bot") }
+                if !botlib.text(body, "to_host").is_empty() { c.handoff.to_host = botlib.text(body, "to_host") }
+                if !botlib.text(body, "direction").is_empty() { c.handoff.direction = botlib.text(body, "direction") }
+                if !botlib.field(body, "hops").is_null() { c.handoff.hops = num(body, "hops").to_u32() }
+                c.handoff.status = if !botlib.text(body, "status").is_empty() { botlib.text(body, "status") } else { kind.clone() }
+                c.handoff.raw = body.clone()
+                c.handoff.error = ""
+                c.result = kind
+            } else if kind == "outcome" && (result == "accepted" || result == "rejected") {
+                if result == "rejected" {
+                    c.error = botlib.text(botlib.field(body, "rejection"), "type")
+                    c.handoff.state = "error"
+                    c.handoff.error = c.error.clone()
+                } else {
+                    c.handoff.state = "ready"
+                    c.handoff.status = "accepted"
+                    c.handoff.raw = body.clone()
+                }
+                c.result = result
+            } else {
+                failure(mut c, "malformed")
+                return
+            }
         } else if c.action_kind == "capture" {
             if kind != "capture_stored" || botlib.text(body, "capture").is_empty() || botlib.text(body, "bot").is_empty() {
                 failure(mut c, "malformed")
@@ -115,9 +238,36 @@ priv fn apply(mut c: Client, f: botlib.Frame, mut out: std.bytes.Bytes) {
         return
     }
     if c.sub == 0 {
+        let hw_field = botlib.field(v, "high_water")
+        let high_water: Option<u64> = if hw_field.is_null() {
+            .None
+        } else {
+            let .Some(hw) = hw_field.as_u64() else {
+                failure(mut c, "malformed")
+                return
+            }
+            .Some(hw)
+        }
+        let paired_field = botlib.field(v, "paired")
+        let paired: Option<Paired> = if paired_field.is_null() {
+            .None
+        } else if paired_field.is_object() {
+            let pdev = botlib.text(paired_field, "device")
+            let ptok = botlib.text(paired_field, "token")
+            let pproof = botlib.text(paired_field, "proof")
+            if pdev.is_empty() || ptok.is_empty() || pproof.is_empty() {
+                failure(mut c, "malformed")
+                return
+            }
+            .Some(Paired { device: pdev, token: ptok, proof: pproof })
+        } else {
+            failure(mut c, "malformed")
+            return
+        }
         let host = Host {
             server: botlib.text(v, "server"), log_id: botlib.text(v, "log_id"),
             role: botlib.text(v, "role"), heartbeat_ms: num(v, "heartbeat_ms"),
+            high_water: high_water, paired: paired,
         }
         if kind != .Hello || num(v, "protocol") != 1 || host.heartbeat_ms == 0
             || host.server.is_empty() || host.log_id.is_empty() || host.role.is_empty() {
@@ -132,19 +282,40 @@ priv fn apply(mut c: Client, f: botlib.Frame, mut out: std.bytes.Bytes) {
             failure(mut c, "forbidden")
             return
         }
+        let same_log = !c.binding.log_id.is_empty() && c.binding.log_id == host.log_id
+        let resume_after: Option<u64> = match host.high_water {
+            .Some(hw) => if same_log && c.last_sequence > 0 && c.last_sequence <= hw {
+                .Some(c.last_sequence)
+            } else {
+                .None
+            },
+            .None => .None,
+        }
+        if resume_after is .None {
+            c.last_sequence = 0
+            c.thread_checkpoint = .None
+            c.shell_checkpoint = .None
+        }
         c.host = host
         if c.target is .None { c.binding = c.host.clone() }
         if c.catalog {
             c.sub = 1
             c.call = 1
             c.subscribe_call = 1
-            let wire = botlib.management(1, 1)
+            let wire = if c.shell_sub_mode {
+                let shell_after: Option<u64> = if c.shell_checkpoint is .Some(_) { resume_after } else { .None }
+                c.resume_pending = shell_after is .Some(_)
+                botlib.attach_after(1, 1, .Shell, shell_after)
+            } else {
+                botlib.management(1, 1)
+            }
             out.push_bytes(wire.view_of())
         } else if c.target is .Some(target) {
             let selection = target.clone()
             begin_management(mut c, selection, mut out)
         } else {
-            subscribe(mut c, mut out, false)
+            let thread_after: Option<u64> = if c.thread_checkpoint is .Some(_) { resume_after } else { .None }
+            subscribe_with_after(mut c, mut out, false, thread_after)
         }
         return
     }
@@ -164,12 +335,14 @@ priv fn apply(mut c: Client, f: botlib.Frame, mut out: std.bytes.Bytes) {
     }
     if num(v, "subscription") != c.sub { return }
     if c.catalog {
-        catalog_frame(mut c, f)
+        catalog_frame(mut c, f, mut out)
         return
     }
     let body = botlib.field(v, "body")
     let seq = num(v, "sequence")
     if kind == .Snapshot {
+        c.resume_pending = false
+        c.thread_checkpoint = .None
         if c.live || botlib.text(body, "kind") != "thread" || !restore(mut c, botlib.field(body, "stream")) {
             failure(mut c, "malformed")
             return
@@ -193,19 +366,25 @@ priv fn apply(mut c: Client, f: botlib.Frame, mut out: std.bytes.Bytes) {
             }
         }
         c.sequence = seq
+        if seq > 0 { c.last_sequence = seq }
         c.live = true
         c.epoch += 1
     } else if kind == .Resync {
+        c.last_sequence = 0
+        c.thread_checkpoint = .None
         subscribe(mut c, mut out, false)
     } else if kind == .Event {
         if c.live && seq > 0 && seq <= c.sequence { return }
         let version = num(body, "version")
         if !c.live || seq == 0 || num(v, "previous") != c.sequence || botlib.text(body, "kind") != "thread"
             || version <= c.version || version - c.version != 1 || !fold(mut c, botlib.field(body, "event")) {
+            c.last_sequence = 0
+            c.thread_checkpoint = .None
             subscribe(mut c, mut out, true)
             return
         }
         c.sequence = seq
+        c.last_sequence = seq
         c.version = version
         c.epoch += 1
     } else if kind == .Delta {

@@ -10,13 +10,53 @@ pub struct Target {
     pub thread: str = "",
 }
 
-/// Read-only management task summary, scoped to the resolved bot.
+/// Task summary scoped to a shell or bot subscription, including handoff metadata.
 @derive(std.Json) pub struct Task {
     pub id: str,
     pub title: str,
     pub phase: str,
     pub doing: str,
     pub needs_user: bool,
+    pub bot: str = "",
+    pub project: str = "",
+    pub parent: str = "",
+    pub open_decisions: u64 = 0,
+    pub from_bot: str = "",
+    pub from_host: str = "",
+    pub to_bot: str = "",
+    pub to_host: str = "",
+    pub direction: str = "",
+    pub hops: u32 = 0,
+}
+
+/// Parse one Wire v1 task summary object (preserving optional handoff fields).
+pub fn parse_task(row: std.json.Value) -> Option<Task> {
+    let id = botlib.text(row, "id")
+    if id.is_empty() { return .None }
+    let handoff = botlib.field(row, "handoff")
+    let from_bot = if !botlib.text(row, "from_bot").is_empty() { botlib.text(row, "from_bot") } else { botlib.text(handoff, "from_bot") }
+    let from_host = if !botlib.text(row, "from_host").is_empty() { botlib.text(row, "from_host") } else { botlib.text(handoff, "from_host") }
+    let to_bot = if !botlib.text(row, "to_bot").is_empty() { botlib.text(row, "to_bot") } else { botlib.text(handoff, "to_bot") }
+    let to_host = if !botlib.text(row, "to_host").is_empty() { botlib.text(row, "to_host") } else { botlib.text(handoff, "to_host") }
+    let direction = if !botlib.text(row, "direction").is_empty() { botlib.text(row, "direction") } else { botlib.text(handoff, "direction") }
+    let hops_val = if !botlib.field(row, "hops").is_null() { num(row, "hops") } else { num(handoff, "hops") }
+    .Some(Task {
+        id: id,
+        title: botlib.text(row, "title"),
+        phase: botlib.text(row, "phase"),
+        doing: botlib.text(row, "doing"),
+        needs_user: botlib.field(row, "needs_user").as_bool() ?? false,
+        bot: botlib.text(row, "bot"),
+        project: botlib.text(row, "project"),
+        parent: botlib.text(row, "parent"),
+        open_decisions: num(row, "open_decisions"),
+        from_bot: from_bot,
+        from_host: from_host,
+        to_bot: to_bot,
+        to_host: to_host,
+        direction: direction,
+        hops: hops_val.to_u32(),
+    })
 }
 
 /// Resolve one operator-visible bot over the caller's already trusted route.
@@ -53,11 +93,10 @@ priv fn begin_management(mut c: Client, target: Target, mut out: std.bytes.Bytes
 priv fn task_update(mut c: Client, row: std.json.Value, bot: str) {
     let id = botlib.text(row, "id")
     c.tasks.retain { t => t.id != id }
-    if botlib.text(row, "bot") == bot && !id.is_empty() {
-        c.tasks.push(Task {
-            id: id, title: botlib.text(row, "title"), phase: botlib.text(row, "phase"),
-            doing: botlib.text(row, "doing"), needs_user: botlib.field(row, "needs_user").as_bool() ?? false,
-        })
+    if botlib.text(row, "bot") == bot {
+        if parse_task(row) is .Some(task) {
+            c.tasks.push(task)
+        }
     }
 }
 

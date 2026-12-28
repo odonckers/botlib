@@ -55,7 +55,12 @@ priv fn restore(mut c: Client, stream: std.json.Value) -> bool {
         c.exists = false
         c.version = 0
         c.title = ""
+        c.model = ""
+        c.permission_mode = ""
+        c.archived = false
         c.contact = Contact {}
+        c.last_priming = .None
+        c.usage = TurnUsage {}
         c.items.clear()
         c.turns.clear()
         c.pending.clear()
@@ -70,6 +75,11 @@ priv fn restore(mut c: Client, stream: std.json.Value) -> bool {
     if !turns.is_array() || !requests.is_array() || !botlib.field(thread, "items").is_array() { return false }
     c.version = num(stream, "version")
     c.title = botlib.text(thread, "title")
+    c.model = botlib.text(botlib.field(thread, "model"), "model")
+    c.permission_mode = botlib.text(thread, "permission_mode")
+    c.archived = botlib.field(thread, "archived").as_bool() ?? false
+    c.last_priming = .None
+    c.usage = TurnUsage {}
     let role = botlib.field(thread, "role")
     c.contact = Contact { bot: botlib.text(role, "bot"), task: botlib.text(role, "task") }
     c.turns.clear()
@@ -180,14 +190,151 @@ priv fn resolved(p: Pending, resolution: std.json.Value) -> Option<Resolved> {
     if done.option.is_empty() { .None } else { .Some(done) }
 }
 
+priv fn fold_priming(turn: str, event: std.json.Value) -> TurnPriming {
+    let raw = botlib.field(event, "priming")
+    let src = if raw.is_object() { raw } else { event }
+    let decision_id = if !botlib.text(src, "decision_id").is_empty() {
+        botlib.text(src, "decision_id")
+    } else {
+        botlib.text(event, "decision_id")
+    }
+    let context_hash = if !botlib.text(src, "context_hash").is_empty() {
+        botlib.text(src, "context_hash")
+    } else {
+        botlib.text(event, "context_hash")
+    }
+    let item_count = if !botlib.field(src, "item_count").is_null() {
+        num(src, "item_count")
+    } else if botlib.field(src, "refs").is_array() {
+        botlib.field(src, "refs").len()
+    } else if !botlib.field(event, "item_count").is_null() {
+        num(event, "item_count")
+    } else {
+        0
+    }
+    let degraded = match botlib.field(src, "degraded").as_bool() {
+        .Some(v) => v,
+        .None => botlib.field(event, "degraded").as_bool() ?? false,
+    }
+    let warning = if !botlib.text(src, "warning").is_empty() {
+        botlib.text(src, "warning")
+    } else {
+        botlib.text(event, "warning")
+    }
+    TurnPriming {
+        turn: turn.clone(),
+        decision_id: decision_id,
+        context_hash: context_hash,
+        item_count: item_count,
+        degraded: degraded,
+        warning: warning,
+    }
+}
+
+priv fn fold_decision_event(mut c: Client, kind: str, event: std.json.Value) -> bool {
+    let id = botlib.text(event, "decision")
+    if id.is_empty() { return false }
+    if kind == "decision_raised" {
+        if c.request_order.contains(id) { return false }
+        for p in c.pending {
+            if p.id == id { return false }
+        }
+        c.pending.push(choice_request(id, "", event, true))
+        return true
+    }
+    if kind == "decision_answered" {
+        let answer = botlib.field(event, "answer")
+        let ans_kind = botlib.text(answer, "kind")
+        let option = if ans_kind == "choose" { botlib.text(answer, "option") } else { "" }
+        if option.is_empty() && (ans_kind != "text" || botlib.field(answer, "text").as_str() is .None) {
+            return false
+        }
+        c.pending.retain { p => !p.agent || p.id != id }
+        c.decisions.retain { d => d.id != id }
+        c.decisions.push(Decision { id: id, state: "answered", answer: ans_kind, option: option })
+        return true
+    }
+    if kind == "decision_withdrawn" {
+        c.pending.retain { p => !p.agent || p.id != id }
+        c.decisions.retain { d => d.id != id }
+        c.decisions.push(Decision { id: id, state: "withdrawn" })
+        return true
+    }
+    false
+}
+
+priv fn fold_task_event(mut c: Client, kind: str, event: std.json.Value) -> bool {
+    if kind == "task_removed" {
+        let id = botlib.text(event, "task")
+        if !id.is_empty() { c.tasks.retain { t => t.id != id } }
+        return true
+    }
+    let row = botlib.field(event, "task")
+    if row.is_object() {
+        if parse_task(row) is .Some(task) {
+            c.tasks.retain { t => t.id != task.id }
+            c.tasks.push(task)
+        }
+        return true
+    }
+    let id = if !botlib.text(event, "task").is_empty() {
+        botlib.text(event, "task")
+    } else {
+        botlib.text(event, "id")
+    }
+    if !id.is_empty() {
+        let phase = botlib.text(event, "phase")
+        let doing = botlib.text(event, "doing")
+        for i in 0..c.tasks.len() {
+            if c.tasks[i].id == id {
+                if !phase.is_empty() { c.tasks[i].phase = phase.clone() }
+                if !doing.is_empty() { c.tasks[i].doing = doing.clone() }
+            }
+        }
+    }
+    true
+}
+
 priv fn fold(mut c: Client, event: std.json.Value) -> bool {
     let kind = botlib.text(event, "type")
     let turn = botlib.text(event, "turn")
     let item = botlib.text(event, "item")
     let status = botlib.text(botlib.field(event, "outcome"), "status")
     if !c.exists || (!event.is_null() && kind.is_empty()) { return false }
-    if kind.starts_with("decision_") || kind.starts_with("inbox_") || kind == "thread_created" { return false }
+    if kind.starts_with("inbox_") || kind == "thread_created" { return false }
+    if kind.starts_with("decision_") {
+        return fold_decision_event(mut c, kind, event)
+    }
+    if kind.starts_with("task_") {
+        return fold_task_event(mut c, kind, event)
+    }
     if kind == "thread_renamed" { c.title = botlib.text(event, "title") }
+    if kind == "thread_archived" { c.archived = true }
+    if kind == "thread_unarchived" { c.archived = false }
+    if kind == "permission_mode_set" {
+        let mode = botlib.text(event, "mode")
+        if !mode.is_empty() { c.permission_mode = mode }
+    }
+    if kind == "model_set" {
+        let m = botlib.field(event, "model")
+        let name = if m.is_object() { botlib.text(m, "model") } else { m.as_str() ?? "" }
+        if !name.is_empty() { c.model = name }
+    }
+    if kind == "turn_primed" {
+        c.last_priming = .Some(fold_priming(turn, event))
+    }
+    if kind == "usage_recorded" {
+        let u = botlib.field(event, "usage")
+        if u.is_object() {
+            c.usage = TurnUsage {
+                turn: turn.clone(),
+                input_tokens: num(u, "input_tokens"),
+                output_tokens: num(u, "output_tokens"),
+                cache_read_tokens: num(u, "cache_read_tokens"),
+                cache_write_tokens: num(u, "cache_write_tokens"),
+            }
+        }
+    }
     if kind == "turn_queued" {
         if !botlib.field(event, "carries").is_null() { return false }
         c.turns.push(Turn { id: turn.clone(), phase: "queued" })
@@ -244,6 +391,12 @@ priv fn fold(mut c: Client, event: std.json.Value) -> bool {
         }
     }
     if kind.starts_with("turn_") || kind == "interrupt_requested" {
+        if kind == "turn_starting" {
+            let mode = botlib.text(event, "permission_mode")
+            if !mode.is_empty() { c.permission_mode = mode }
+            let m = botlib.text(botlib.field(event, "model"), "model")
+            if !m.is_empty() { c.model = m }
+        }
         for i in 0..c.turns.len() {
             if c.turns[i].id == turn {
                 if kind == "interrupt_requested" { c.turns[i].interrupted = true }
